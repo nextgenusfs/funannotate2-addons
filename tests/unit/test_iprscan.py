@@ -193,7 +193,10 @@ class TestIprscan(unittest.TestCase):
         self.assertEqual(annotations["protein1"]["go_terms"][0]["id"], "GO:0003677")
 
     def test_parse_iprscan_xml_current_namespace_and_xref(self):
-        annotations = parse_iprscan_xml(CURRENT_NAMESPACE_XML_FIXTURE)
+        out_tsv = os.path.join(self.test_dir, "xml_annotations.tsv")
+        annotations = parse_iprscan_xml(
+            CURRENT_NAMESPACE_XML_FIXTURE, output_file=out_tsv
+        )
 
         self.assertIn("FUN2_000001-T1", annotations)
         protein = annotations["FUN2_000001-T1"]
@@ -201,6 +204,23 @@ class TestIprscan(unittest.TestCase):
         self.assertEqual(protein["interpro_domains"][0]["id"], "IPR000001")
         self.assertEqual(protein["go_terms"][0]["id"], "GO:0003677")
         self.assertEqual(protein["pathways"][0]["id"], "map00010")
+
+        with open(out_tsv, "r") as f:
+            content = f.read()
+        self.assertIn("FUN2_000001-T1\tdb_xref\tInterPro:IPR000001\n", content)
+        self.assertIn(
+            "FUN2_000001-T1\tnote\tInterPro:IPR000001 DNA binding\n", content
+        )
+        self.assertIn("FUN2_000001-T1\tgo_terms\tGO:0003677\n", content)
+
+    def test_parse_iprscan_tsv_output_file(self):
+        out_tsv = os.path.join(self.test_dir, "tsv_annotations.tsv")
+        parse_iprscan_tsv(self.sample_tsv_file, output_file=out_tsv)
+        with open(out_tsv, "r") as f:
+            content = f.read()
+        self.assertIn("protein1\tdb_xref\tInterPro:IPR000001\n", content)
+        self.assertIn("protein1\tnote\tInterPro:IPR000001 DNA binding\n", content)
+        self.assertIn("protein1\tgo_terms\tGO:0003677\n", content)
 
     def test_iprscan_to_json(self):
         # Test converting TSV to JSON

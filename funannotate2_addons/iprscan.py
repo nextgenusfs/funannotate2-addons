@@ -184,105 +184,118 @@ def parse_iprscan_xml(input_file, output_file=None, gene_dict=None):
 
     # Iterate through protein matches
     for protein in root.findall(f".//{qname('protein')}"):
-        protein_id = protein.attrib.get("id", "")
-        if not protein_id:
-            xref = protein.find(qname("xref"))
-            if xref is not None:
-                protein_id = xref.attrib.get("id", "")
-        if not protein_id:
+        protein_ids = [
+            xref.attrib.get("id", "")
+            for xref in protein.findall(qname("xref"))
+            if xref.attrib.get("id")
+        ]
+        if not protein_ids:
+            attr_id = protein.attrib.get("id", "")
+            if attr_id:
+                protein_ids = [attr_id]
+        if not protein_ids:
             sequence = protein.find(qname("sequence"))
             if sequence is not None and sequence.text:
-                protein_id = sequence.text.strip()
-        if not protein_id:
+                protein_ids = [sequence.text.strip()]
+        if not protein_ids:
             continue
-
-        if protein_id not in annotations:
-            annotations[protein_id] = {
-                "interpro_domains": [],
-                "go_terms": [],
-                "pathways": [],
-                "signatures": [],
-            }
 
         matches = protein.find(qname("matches"))
         if matches is None:
+            for protein_id in protein_ids:
+                if protein_id not in annotations:
+                    annotations[protein_id] = {
+                        "interpro_domains": [],
+                        "go_terms": [],
+                        "pathways": [],
+                        "signatures": [],
+                    }
             continue
 
-        # Get matches
-        for match in matches:
-            if not match.tag.split("}")[-1].endswith("-match"):
-                continue
+        for protein_id in protein_ids:
+            if protein_id not in annotations:
+                annotations[protein_id] = {
+                    "interpro_domains": [],
+                    "go_terms": [],
+                    "pathways": [],
+                    "signatures": [],
+                }
 
-            signature = match.find(qname("signature"))
-            if signature is not None:
-                sig_acc = signature.attrib.get("ac", "")
-                sig_desc = signature.attrib.get("desc", "")
-                sig_name = signature.attrib.get("name", "")
+            # Get matches
+            for match in matches:
+                if not match.tag.split("}")[-1].endswith("-match"):
+                    continue
 
-                # Add to signatures
-                if sig_acc and unique_by_id(
-                    annotations[protein_id]["signatures"], sig_acc
-                ):
-                    annotations[protein_id]["signatures"].append(
-                        {"id": sig_acc, "name": sig_name, "description": sig_desc}
-                    )
+                signature = match.find(qname("signature"))
+                if signature is not None:
+                    sig_acc = signature.attrib.get("ac", "")
+                    sig_desc = signature.attrib.get("desc", "")
+                    sig_name = signature.attrib.get("name", "")
 
-                # Get InterPro domains
-                entry = signature.find(qname("entry"))
-                if entry is not None:
-                    entry_acc = entry.attrib.get("ac", "")
-                    entry_desc = entry.attrib.get("desc", "")
-                    entry_name = entry.attrib.get("name", "")
-
-                    # Add to InterPro domains
-                    if entry_acc and unique_by_id(
-                        annotations[protein_id]["interpro_domains"], entry_acc
+                    # Add to signatures
+                    if sig_acc and unique_by_id(
+                        annotations[protein_id]["signatures"], sig_acc
                     ):
-                        annotations[protein_id]["interpro_domains"].append(
-                            {
-                                "id": entry_acc,
-                                "name": entry_name,
-                                "description": entry_desc,
-                            }
+                        annotations[protein_id]["signatures"].append(
+                            {"id": sig_acc, "name": sig_name, "description": sig_desc}
                         )
 
-                # Get GO terms
-                go_terms = signature.findall(f".//{qname('go-xref')}")
-                if not go_terms:
-                    go_terms = match.findall(f".//{qname('go-term')}")
-                for go_term in go_terms:
-                    go_id = go_term.attrib.get("id", "")
-                    go_name = go_term.attrib.get("name", "")
-                    go_category = go_term.attrib.get("category", "")
+                    # Get InterPro domains
+                    entry = signature.find(qname("entry"))
+                    if entry is not None:
+                        entry_acc = entry.attrib.get("ac", "")
+                        entry_desc = entry.attrib.get("desc", "")
+                        entry_name = entry.attrib.get("name", "")
 
-                    # Add to GO terms
-                    if go_id and unique_by_id(
-                        annotations[protein_id]["go_terms"], go_id
-                    ):
-                        annotations[protein_id]["go_terms"].append(
-                            {"id": go_id, "name": go_name, "category": go_category}
-                        )
+                        # Add to InterPro domains
+                        if entry_acc and unique_by_id(
+                            annotations[protein_id]["interpro_domains"], entry_acc
+                        ):
+                            annotations[protein_id]["interpro_domains"].append(
+                                {
+                                    "id": entry_acc,
+                                    "name": entry_name,
+                                    "description": entry_desc,
+                                }
+                            )
 
-                # Get pathways
-                pathways = signature.findall(f".//{qname('pathway-xref')}")
-                if not pathways:
-                    pathways = match.findall(f".//{qname('pathway')}")
-                for pathway in pathways:
-                    pathway_id = pathway.attrib.get("id", "")
-                    pathway_name = pathway.attrib.get("name", "")
-                    pathway_db = pathway.attrib.get("db", "")
+                    # Get GO terms
+                    go_terms = signature.findall(f".//{qname('go-xref')}")
+                    if not go_terms:
+                        go_terms = match.findall(f".//{qname('go-term')}")
+                    for go_term in go_terms:
+                        go_id = go_term.attrib.get("id", "")
+                        go_name = go_term.attrib.get("name", "")
+                        go_category = go_term.attrib.get("category", "")
 
-                    # Add to pathways
-                    if pathway_id and unique_by_id(
-                        annotations[protein_id]["pathways"], pathway_id
-                    ):
-                        annotations[protein_id]["pathways"].append(
-                            {
-                                "id": pathway_id,
-                                "name": pathway_name,
-                                "database": pathway_db,
-                            }
-                        )
+                        # Add to GO terms
+                        if go_id and unique_by_id(
+                            annotations[protein_id]["go_terms"], go_id
+                        ):
+                            annotations[protein_id]["go_terms"].append(
+                                {"id": go_id, "name": go_name, "category": go_category}
+                            )
+
+                    # Get pathways
+                    pathways = signature.findall(f".//{qname('pathway-xref')}")
+                    if not pathways:
+                        pathways = match.findall(f".//{qname('pathway')}")
+                    for pathway in pathways:
+                        pathway_id = pathway.attrib.get("id", "")
+                        pathway_name = pathway.attrib.get("name", "")
+                        pathway_db = pathway.attrib.get("db", "")
+
+                        # Add to pathways
+                        if pathway_id and unique_by_id(
+                            annotations[protein_id]["pathways"], pathway_id
+                        ):
+                            annotations[protein_id]["pathways"].append(
+                                {
+                                    "id": pathway_id,
+                                    "name": pathway_name,
+                                    "database": pathway_db,
+                                }
+                            )
 
     # Write to output file if specified
     if output_file:
@@ -295,23 +308,35 @@ def parse_iprscan_xml(input_file, output_file=None, gene_dict=None):
 
                 # Add InterPro domains
                 for domain in annot["interpro_domains"]:
-                    out.write(
-                        f"{protein_id}\tnote\tInterPro:{domain['id']} {domain['name']}\n"
-                    )
+                    out.write(f"{protein_id}\tdb_xref\tInterPro:{domain['id']}\n")
+                    desc = domain.get("description") or domain.get("name") or ""
+                    if desc and desc != "-":
+                        out.write(
+                            f"{protein_id}\tnote\tInterPro:{domain['id']} {desc}\n"
+                        )
 
                 # Add signatures
                 for sig in annot["signatures"]:
-                    out.write(f"{protein_id}\tnote\t{sig['id']} {sig['name']}\n")
+                    desc = sig.get("description") or sig.get("name") or ""
+                    if desc and desc != "-":
+                        out.write(f"{protein_id}\tnote\t{sig['id']} {desc}\n")
+                    else:
+                        out.write(f"{protein_id}\tnote\t{sig['id']}\n")
 
                 # Add GO terms
                 for go in annot["go_terms"]:
-                    out.write(f"{protein_id}\tgo_term\t{go['id']}\n")
+                    out.write(f"{protein_id}\tgo_terms\t{go['id']}\n")
 
                 # Add pathways
                 for pathway in annot["pathways"]:
-                    out.write(
-                        f"{protein_id}\tnote\tPathway:{pathway['database']}:{pathway['id']} {pathway['name']}\n"
-                    )
+                    if pathway.get("name"):
+                        out.write(
+                            f"{protein_id}\tnote\tPathway:{pathway['database']}:{pathway['id']} {pathway['name']}\n"
+                        )
+                    else:
+                        out.write(
+                            f"{protein_id}\tnote\tPathway:{pathway['database']}:{pathway['id']}\n"
+                        )
 
     return annotations
 
@@ -407,6 +432,8 @@ def parse_iprscan_tsv(input_file, output_file=None, gene_dict=None):
 
             # Add GO terms
             for go_term in go_terms:
+                # Strip source suffix if present (e.g., GO:0003677(InterPro) -> GO:0003677)
+                go_term = go_term.split("(")[0].strip()
                 # GO terms should be kept as whole (e.g., GO:0003677)
                 # Don't split GO terms on colon
                 if go_term and go_term not in [
@@ -426,6 +453,8 @@ def parse_iprscan_tsv(input_file, output_file=None, gene_dict=None):
                         if " - " in pathway_id_name
                         else (pathway_id_name, "")
                     )
+                    pathway_id = pathway_id.strip()
+                    pathway_name = pathway_name.strip()
 
                     if pathway_id and pathway_id not in [
                         p["id"] for p in annotations[protein_id]["pathways"]
@@ -449,23 +478,35 @@ def parse_iprscan_tsv(input_file, output_file=None, gene_dict=None):
 
                 # Add InterPro domains
                 for domain in annot["interpro_domains"]:
-                    out.write(
-                        f"{protein_id}\tnote\tInterPro:{domain['id']} {domain['description']}\n"
-                    )
+                    out.write(f"{protein_id}\tdb_xref\tInterPro:{domain['id']}\n")
+                    desc = domain.get("description") or domain.get("name") or ""
+                    if desc and desc != "-":
+                        out.write(
+                            f"{protein_id}\tnote\tInterPro:{domain['id']} {desc}\n"
+                        )
 
                 # Add signatures
                 for sig in annot["signatures"]:
-                    out.write(f"{protein_id}\tnote\t{sig['id']} {sig['description']}\n")
+                    desc = sig.get("description") or ""
+                    if desc and desc != "-":
+                        out.write(f"{protein_id}\tnote\t{sig['id']} {desc}\n")
+                    else:
+                        out.write(f"{protein_id}\tnote\t{sig['id']}\n")
 
                 # Add GO terms
                 for go in annot["go_terms"]:
-                    out.write(f"{protein_id}\tgo_term\t{go['id']}\n")
+                    out.write(f"{protein_id}\tgo_terms\t{go['id']}\n")
 
                 # Add pathways
                 for pathway in annot["pathways"]:
-                    out.write(
-                        f"{protein_id}\tnote\tPathway:{pathway['database']}:{pathway['id']} {pathway['name']}\n"
-                    )
+                    if pathway.get("name"):
+                        out.write(
+                            f"{protein_id}\tnote\tPathway:{pathway['database']}:{pathway['id']} {pathway['name']}\n"
+                        )
+                    else:
+                        out.write(
+                            f"{protein_id}\tnote\tPathway:{pathway['database']}:{pathway['id']}\n"
+                        )
 
     return annotations
 

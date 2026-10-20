@@ -223,13 +223,20 @@ def write_standardized_output(annotations, output_file, protein_to_transcript=No
 
                     if "interpro_domains" in annot:
                         for domain in annot["interpro_domains"]:
-                            out.write(
-                                f"{entity_id}\tnote\tInterPro:{domain['id']} {domain.get('name', '')}\n"
+                            out.write(f"{entity_id}\tdb_xref\tInterPro:{domain['id']}\n")
+                            desc = (
+                                domain.get("description")
+                                or domain.get("name")
+                                or ""
                             )
+                            if desc:
+                                out.write(
+                                    f"{entity_id}\tnote\tInterPro:{domain['id']} {desc}\n"
+                                )
 
                     if "go_terms" in annot:
                         for go in annot["go_terms"]:
-                            out.write(f"{entity_id}\tgo_term\t{go['id']}\n")
+                            out.write(f"{entity_id}\tgo_terms\t{go['id']}\n")
 
                     if "pathways" in annot:
                         for pathway in annot["pathways"]:
