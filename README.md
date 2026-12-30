@@ -12,7 +12,7 @@ All modules in funannotate2-addons produce a standardized 3-column TSV file that
 
 Where:
 - **gene_id**: The identifier for the protein or gene
-- **annotation_type**: The type of annotation (e.g., "name", "note", "go_term", "EC_number")
+- **annotation_type**: The type of annotation (e.g., "name", "note", "db_xref", "go_terms", "EC_number")
 - **annotation_value**: The actual annotation content
 
 This standardized format makes it easy to integrate the results with funannotate2's annotation system.
@@ -65,8 +65,8 @@ f2a emapper -i /path/to/funannotate2_predict_folder --cpus 8
 # Specify output directory
 f2a emapper -i /path/to/funannotate2_predict_folder -o /path/to/output_dir --cpus 8
 
-# Specify database
-f2a emapper -i /path/to/funannotate2_predict_folder --cpus 8 --database eggnog_proteins
+# Specify diamond database
+f2a emapper -i /path/to/funannotate2_predict_folder --cpus 8 --dmnd_db eggnog_proteins.dmnd
 
 # Export annotations to JSON
 f2a emapper -i /path/to/funannotate2_predict_folder --cpus 8 --json
@@ -74,7 +74,7 @@ f2a emapper -i /path/to/funannotate2_predict_folder --cpus 8 --json
 
 The module will generate:
 1. A standard eggnog-mapper output file
-2. An annotations file with gene names, descriptions, and EC numbers in the standardized 3-column format
+2. An annotations file with gene names, descriptions, EC numbers, and GO terms in the standardized 3-column format
 3. Optional JSON file with annotation information
 
 ### InterProScan
@@ -83,7 +83,7 @@ InterProScan is a tool that scans protein sequences for matches against the Inte
 
 ```bash
 # Basic usage
-f2a iprscan -i /path/to/funannotate2_predict_folder --cpus  8
+f2a iprscan -i /path/to/funannotate2_predict_folder --cpus 8
 
 # Specify output directory
 f2a iprscan -i /path/to/funannotate2_predict_folder -o /path/to/output_dir --cpus 8
@@ -92,7 +92,7 @@ f2a iprscan -i /path/to/funannotate2_predict_folder -o /path/to/output_dir --cpu
 f2a iprscan -i /path/to/funannotate2_predict_folder --cpus 8 --applications "Pfam,SMART,CDD"
 
 # Disable GO term lookup
-f2a iprscan -i /path/to/funannotate2_predict_folder --cpu 8 --no-goterms
+f2a iprscan -i /path/to/funannotate2_predict_folder --cpus 8 --no-goterms
 ```
 
 ### antiSMASH
@@ -140,7 +140,7 @@ f2a signalp6 -i /path/to/funannotate2_predict_folder -o /path/to/output_dir
 f2a signalp6 -i /path/to/funannotate2_predict_folder --organism other
 
 # Generate plots
-f2a signalp6 -i /path/to/funannotate2_predict_folder --plot
+f2a signalp6 -i /path/to/funannotate2_predict_folder --format png
 
 # Export predictions to JSON
 f2a signalp6 -i /path/to/funannotate2_predict_folder --json
@@ -156,7 +156,7 @@ The module will generate:
 
 ## Requirements
 
-- Python 3.7+
+- Python 3.9+
 - External tools must be installed separately:
   - EggNOG Mapper: https://github.com/eggnogdb/eggnog-mapper
   - InterProScan: https://interproscan-docs.readthedocs.io/en/latest/
@@ -167,8 +167,6 @@ The module will generate:
 
 funannotate2-addons has minimal dependencies:
 - packaging
-- requests
-- gfftk
 - gb-io (for GenBank file parsing)
 
 Note: The antiSMASH module uses gb-io instead of BioPython to reduce dependencies.

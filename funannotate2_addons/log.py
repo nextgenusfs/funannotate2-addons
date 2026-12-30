@@ -1,12 +1,12 @@
+import logging
 import os
 import platform
-import logging
 import tracemalloc
-from .__init__ import __version__
+
+from . import __version__
 from .utilities import human_readable_size
 
-green = "\033[92m"
-END = "\033[0m"
+LOGGER_NAME = "funannotate2_addons"
 
 
 class CustomFormatter(logging.Formatter):
@@ -19,7 +19,6 @@ class CustomFormatter(logging.Formatter):
     end = "\033[0m"
     date_format = green + "%(asctime)s " + end
     msg_format = "%(message)s"
-    file_format = "%(asctime)s %(message)s"
 
     FORMATS = {
         logging.DEBUG: date_format + grey + msg_format + reset,
@@ -28,17 +27,13 @@ class CustomFormatter(logging.Formatter):
         logging.ERROR: date_format + red + msg_format + reset,
         logging.CRITICAL: date_format + bold_red + msg_format + reset,
     }
-    FILE_FORMATS = {
-        logging.DEBUG: file_format,
-        logging.INFO: file_format,
-        logging.WARNING: file_format,
-        logging.ERROR: file_format,
-        logging.CRITICAL: file_format,
+    FORMATTERS = {
+        level: logging.Formatter(fmt, datefmt="[%b %d %I:%M %p]")
+        for level, fmt in FORMATS.items()
     }
 
     def format(self, record):
-        log_fmt = self.FORMATS.get(record.levelno)
-        formatter = logging.Formatter(log_fmt, datefmt="[%b %d %I:%M %p]")
+        formatter = self.FORMATTERS.get(record.levelno, self.FORMATTERS[logging.INFO])
         return formatter.format(record)
 
 
@@ -52,66 +47,73 @@ class FileFormatter(logging.Formatter):
         logging.ERROR: file_format,
         logging.CRITICAL: file_format,
     }
+    FORMATTERS = {
+        level: logging.Formatter(fmt, datefmt="[%b %d %I:%M %p]")
+        for level, fmt in FILE_FORMATS.items()
+    }
 
     def format(self, record):
-        log_fmt = self.FILE_FORMATS.get(record.levelno)
-        formatter = logging.Formatter(log_fmt, datefmt="[%b %d %I:%M %p]")
+        formatter = self.FORMATTERS.get(record.levelno, self.FORMATTERS[logging.INFO])
         return formatter.format(record)
 
 
-def startLogging(logfile=False):
+def _clear_handlers(logger):
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+
+def startLogging(logfile=False, trace_memory=False):
     """
     Start logging with a custom formatter and optional file handler.
 
-    This function initializes logging with a custom formatter for console output.
-    If a logfile path is provided, it also sets up a file handler to log messages
-    to the specified file. The logger captures memory allocation snapshots using
-    `tracemalloc` for debugging purposes.
+    Configures the package-level ``funannotate2_addons`` logger so child module
+    loggers inherit handlers consistently. Existing handlers are cleared and
+    closed before attaching new ones so calling this with a ``logfile`` always
+    activates file logging without duplicating lines or leaking descriptors.
 
     Parameters:
     - logfile (str, optional): Path to a log file. If provided, logs will be written to this file.
+    - trace_memory (bool, optional): Enable ``tracemalloc`` memory tracing (default is False).
 
     Returns:
-    - logging.Logger: Configured logger object for logging.
+    - logging.Logger: Configured package logger object.
     """
-    # Start memory tracing if not already started
-    if not tracemalloc.is_tracing():
+    if trace_memory and not tracemalloc.is_tracing():
         tracemalloc.start()
 
-    # Get the logger
-    logger = logging.getLogger(__name__)
+    logger = logging.getLogger(LOGGER_NAME)
     logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    _clear_handlers(logger)
 
-    # Only add handlers if they don't already exist
-    if not logger.handlers:
-        # Add console handler
-        sth = logging.StreamHandler()
-        sth.setLevel(logging.INFO)
-        sth.setFormatter(CustomFormatter())
-        logger.addHandler(sth)
+    sth = logging.StreamHandler()
+    sth.setLevel(logging.INFO)
+    sth.setFormatter(CustomFormatter())
+    logger.addHandler(sth)
 
-        # Add file handler if requested
-        if logfile:
-            # remove if exists else will just keep appending
-            if os.path.isfile(logfile):
-                os.remove(logfile)
-            fhnd = logging.FileHandler(logfile)
-            fhnd.setLevel(logging.DEBUG)
-            fhnd.setFormatter(FileFormatter())
-            logger.addHandler(fhnd)
+    if logfile:
+        log_dir = os.path.dirname(logfile)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        # remove if exists else will just keep appending
+        if os.path.isfile(logfile):
+            os.remove(logfile)
+        fhnd = logging.FileHandler(logfile)
+        fhnd.setLevel(logging.DEBUG)
+        fhnd.setFormatter(FileFormatter())
+        logger.addHandler(fhnd)
 
-        # Log system info only once when handlers are first added
-        system_info(logger.info)
-
+    system_info(logger.info)
     return logger
 
 
 def system_info(log):
     """
-    Log system information including Python version and versions of funannotate2, gfftk, and buscolite.
-
-    This function logs the current Python version along with the versions of the funannotate2,
-    gfftk, and buscolite packages. It uses the provided logging function to output the information.
+    Log system information including Python and funannotate2-addons versions.
 
     Parameters:
     - log (function): A logging function to output the system information.
@@ -129,11 +131,7 @@ def system_info(log):
 
 def finishLogging(log, module):
     """
-    Stop memory tracing, calculate peak memory usage, and log the module's completion.
-
-    This function stops the memory tracing initiated by `tracemalloc`, calculates the peak
-    memory usage during the module's execution, and logs this information using the provided
-    logging function.
+    Stop memory tracing if active, log peak memory usage, and close handlers.
 
     Parameters:
     - log (function): A function used for logging messages.
@@ -142,14 +140,14 @@ def finishLogging(log, module):
     Returns:
     - None
     """
-    current, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    if tracemalloc.is_tracing():
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+    else:
+        peak = 0
     log(
         "{} module finished: peak memory usage={}".format(
             module, human_readable_size(peak)
         )
     )
-
-
-def log_dependencies(script=False):
-    return 0
+    _clear_handlers(logging.getLogger(LOGGER_NAME))

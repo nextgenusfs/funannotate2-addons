@@ -10,11 +10,9 @@ readme = {file = "README.md", content-type = "text/markdown"}
 authors = [
     {name = "Jon Palmer", email = "nextgenusfs@gmail.com"}
 ]
-requires-python = ">=3.7.0"
+requires-python = ">=3.9"
 dependencies = [
     "packaging",
-    "requests",
-    "gfftk",
     "gb-io"
 ]
 license = {file = "LICENSE.md"}
@@ -41,7 +39,7 @@ testpaths = ["tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
-addopts = "-v --cov=funannotate2_addons"
+addopts = "-v"
 
 [project.urls]
 Homepage = "https://github.com/nextgenusfs/funannotate2-addons"
@@ -62,7 +60,7 @@ exclude = [
 
 [tool.black]
 line-length = 100
-target-version = ['py38']
+target-version = ['py39']
 include = '\.pyi?$'
 extend-exclude = '''/(\n  # Directories
   \.git

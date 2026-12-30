@@ -1,10 +1,7 @@
-import sys
-import os
 import argparse
 import shutil
-from .__init__ import __version__
+import sys
 import textwrap as _textwrap
-
 
 END_FORMATTING = "\033[0m"
 BOLD = "\033[1m"
@@ -20,39 +17,55 @@ _UNRECOGNIZED_ARGS_ATTR = "_unrecognized_args"
 
 class MyParser(argparse.ArgumentParser):
     """
-    This subclass of ArgumentParser changes the error messages, such that if a command is run with
-    no other arguments, it will display the help text. If there is a different error, it will give
-    the normal response (usage and error).
+    Subclass of ArgumentParser that prints help text before the error message
+    when a leaf parser is missing required arguments.
     """
 
     def error(self, message):
-        if len(sys.argv) == 2:  # if a command was given but nothing else
+        if (
+            self._subparsers is None
+            and "the following arguments are required:" in message
+        ):
             self.print_help(file=sys.stderr)
-            sys.exit(2)
+            self.exit(2, f"\n{self.prog}: error: {message}\n")
         else:
             super().error(message)
 
 
 class MyHelpFormatter(argparse.HelpFormatter):
     """
-    This is a custom formatter class for argparse. It allows for some custom formatting,
-    in particular for the help texts with multiple options (like bridging mode and verbosity level).
-    http://stackoverflow.com/questions/3853722
+    Custom argparse HelpFormatter that preserves terminal width, appends
+    non-boolean defaults when missing, and supports '|n' paragraph breaks.
     """
 
     def __init__(self, prog):
         terminal_width = shutil.get_terminal_size().columns
-        os.environ["COLUMNS"] = str(terminal_width)
         max_help_position = min(max(24, terminal_width // 3), 40)
-        super().__init__(prog, max_help_position=max_help_position)
+        super().__init__(
+            prog, max_help_position=max_help_position, width=terminal_width
+        )
 
     def _get_help_string(self, action):
         """
-        Override this function to add default values, but only when 'default' is not already in the
-        help text.
+        Append default values when 'default' is not already in the help text,
+        skipping boolean/store/count flags and suppressed/empty help strings.
         """
         help_text = action.help
-        if action.default != argparse.SUPPRESS and action.default is not None:
+        if help_text is None:
+            return ""
+        if (
+            action.default != argparse.SUPPRESS
+            and action.default is not None
+            and not isinstance(
+                action,
+                (
+                    argparse._StoreTrueAction,
+                    argparse._StoreFalseAction,
+                    argparse._CountAction,
+                ),
+            )
+            and not isinstance(action.default, bool)
+        ):
             if "default" not in help_text.lower():
                 help_text += " (default: {})".format(action.default)
             elif "default: DEFAULT" in help_text:
@@ -62,10 +75,7 @@ class MyHelpFormatter(argparse.HelpFormatter):
         return help_text
 
     def _split_lines(self, text, width):
-        """
-        Override this method to add special behaviour for help texts that start with:
-          'R|' - loop text one option per line
-        """
+        """Delegate line splitting to argparse.HelpFormatter."""
         return argparse.HelpFormatter._split_lines(self, text, width)
 
     def _format_action(self, action):

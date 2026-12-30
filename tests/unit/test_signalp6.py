@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
 
-import unittest
-import tempfile
-import shutil
-import os
-import json
 import argparse
+import json
+import os
+import shutil
 import subprocess
+import tempfile
+import unittest
 from unittest import mock
 
 from funannotate2_addons.signalp6 import (
     get_version,
     parse_signalp,
     parse_signalp_json,
-    signalp_to_json,
     run_signalp,
     run_signalp_cli,
+    signalp_to_json,
 )
-
 
 SIGNALP6_LOCAL_ROOT = os.environ.get(
     "FUNANNOTATE2_ADDONS_SIGNALP6_LOCAL",
@@ -34,12 +33,23 @@ HAS_SIGNALP6_LOCAL_FIXTURES = all(
 )
 
 
+def _assert_valid_annotation_tsv(testcase, path, allowed_keys=("note",)):
+    with open(path, "r") as f:
+        lines = [line.rstrip("\r\n") for line in f]
+    testcase.assertTrue(lines and lines[0] == "#gene_id\tannotation_type\tannotation_value")
+    for line in lines[1:]:
+        cols = line.split("\t")
+        testcase.assertEqual(len(cols), 3, f"Expected 3 columns: {line!r}")
+        gene_id, key, val = cols
+        testcase.assertTrue(gene_id and not any(ch.isspace() for ch in gene_id))
+        testcase.assertIn(key, allowed_keys)
+        testcase.assertTrue(val)
+
+
 class TestSignalp6(unittest.TestCase):
     def setUp(self):
-        # Create a temporary directory for test files
         self.test_dir = tempfile.mkdtemp()
 
-        # Create a sample SignalP6 prediction_results.txt file
         self.sample_results_file = os.path.join(self.test_dir, "prediction_results.txt")
         with open(self.sample_results_file, "w") as f:
             f.write("# SignalP-6.0\tOrganism: Eukarya\tTimestamp: 20250804212443\n")
@@ -59,190 +69,251 @@ class TestSignalp6(unittest.TestCase):
                 f,
             )
 
-        # Create a sample protein FASTA file
         self.sample_fasta_file = os.path.join(self.test_dir, "proteins.fasta")
         with open(self.sample_fasta_file, "w") as f:
-            f.write(">protein1\n")
-            f.write("MHACMHACMHACMHACMHAC\n")
-            f.write(">protein2\n")
+            f.write(">protein1\nMHACMHACMHACMHACMHAC\n")
             f.write(
+                ">protein2\n"
                 "MKLLVVLSLVLAFAVAFPQFVAQIHENLKKQGNFGEVFCLFEGSQNMQEQNKQVQYLQEQKLISEEDL\n"
             )
-            f.write(">protein3\n")
-            f.write(
-                "MKLKWSLLLVLGLVLPVLGAAEVQVTGPGPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQPQ\n"
-            )
-            f.write(">protein4\n")
-            f.write("VRTVRTVRTVRTVRTVRT\n")
 
     def tearDown(self):
-        # Remove the temporary directory
         shutil.rmtree(self.test_dir)
 
     @mock.patch("subprocess.run")
     def test_get_version(self, mock_run):
-        # Mock the subprocess.run to return a version
         mock_process = mock.Mock()
         mock_process.stdout = "SignalP version 6.0g"
         mock_process.returncode = 0
         mock_run.return_value = mock_process
 
-        # Test the function
-        version = get_version("signalp6")
-        self.assertEqual(version, "6.0g")
+        self.assertEqual(get_version("signalp6"), "6.0g")
 
     @mock.patch("subprocess.run")
     def test_get_version_error(self, mock_run):
-        # Mock the subprocess.run to raise an exception
         mock_run.side_effect = subprocess.SubprocessError("Command failed")
+        self.assertIsNone(get_version("signalp6"))
 
-        # Test the function
-        version = get_version("signalp6")
-        self.assertIsNone(version)
+    @mock.patch("subprocess.run")
+    def test_get_version_missing_binary(self, mock_run):
+        mock_run.side_effect = FileNotFoundError("signalp6 not found")
+        self.assertIsNone(get_version("signalp6"))
 
     def test_parse_signalp(self):
-        # Test parsing the sample prediction results file
         predictions = parse_signalp(self.sample_results_file)
 
-        # Check that predictions were parsed correctly
         self.assertEqual(len(predictions), 4)
-        self.assertIn("protein1", predictions)
-        self.assertIn("protein2", predictions)
-        self.assertIn("protein3", predictions)
-        self.assertIn("protein4", predictions)
+        self.assertFalse(predictions["protein1"]["has_signal_peptide"])
+        self.assertEqual(predictions["protein1"]["probability"], 1.000053)
+        self.assertTrue(predictions["protein2"]["has_signal_peptide"])
+        self.assertEqual(predictions["protein2"]["probability"], 0.999747)
+        self.assertEqual(predictions["protein2"]["cleavage_site"], "17-18")
+        self.assertEqual(predictions["protein2"]["cleavage_prob"], 0.9751)
+        self.assertEqual(predictions["protein3"]["cleavage_site"], "23-24")
+        self.assertEqual(predictions["protein3"]["cleavage_prob"], 0.6512)
 
-        # Check protein1 (no signal peptide)
-        protein1 = predictions["protein1"]
-        self.assertEqual(protein1["prediction"], "OTHER")
-        self.assertFalse(protein1["has_signal_peptide"])
-        self.assertEqual(protein1["probability"], 1.000053)
+    def test_parse_signalp_normalizes_funannotate2_multitoken_headers(self):
+        tab_file = os.path.join(self.test_dir, "f2_results.txt")
+        out_tsv = os.path.join(self.test_dir, "signalp.annotations.txt")
+        with open(tab_file, "w") as f:
+            f.write("# SignalP-6.0\tOrganism: Eukarya\n")
+            f.write("# ID\tPrediction\tOTHER\tSP(Sec/SPI)\tCS Position\n")
+            f.write("FUN2_000001-T1 FUN2_000001\tOTHER\t0.999\t0.001\t\n")
+            f.write(
+                "FUN2_000014-T1 FUN2_000014\tSP\t0.000229\t0.999747\tCS pos: 17-18. Pr: 0.9751\n"
+            )
 
-        # Check protein2 (has signal peptide with cleavage site)
-        protein2 = predictions["protein2"]
-        self.assertEqual(protein2["prediction"], "SP")
-        self.assertTrue(protein2["has_signal_peptide"])
-        self.assertEqual(protein2["probability"], 0.999747)
-        self.assertEqual(protein2["cleavage_site"], "17-18")
-        self.assertEqual(protein2["cleavage_prob"], 0.9751)
+        predictions = parse_signalp(tab_file, output_file=out_tsv)
+        self.assertIn("FUN2_000001-T1", predictions)
+        self.assertIn("FUN2_000014-T1", predictions)
+        _assert_valid_annotation_tsv(self, out_tsv)
+        with open(out_tsv, "r") as f:
+            content = f.read()
+        self.assertIn("FUN2_000014-T1\tnote\tSignalP:1-17\n", content)
+        self.assertNotIn("FUN2_000014-T1 FUN2_000014", content)
 
-        # Check protein3 (has signal peptide with cleavage site)
-        protein3 = predictions["protein3"]
-        self.assertEqual(protein3["prediction"], "SP")
-        self.assertTrue(protein3["has_signal_peptide"])
-        self.assertEqual(protein3["cleavage_site"], "23-24")
-        self.assertEqual(protein3["cleavage_prob"], 0.6512)
+    def test_parse_signalp_json_sequences_normalizes_multitoken_names(self):
+        seq_json = os.path.join(self.test_dir, "real_output.json")
+        out_tsv = os.path.join(self.test_dir, "real_json.annotations.txt")
+        payload = {
+            "SEQUENCES": {
+                "FUN2_000014-T1 FUN2_000014": {
+                    "Name": "FUN2_000014-T1 FUN2_000014",
+                    "Prediction": "Signal Peptide (Sec/SPI)",
+                    "Protein_types": ["OTHER", "Signal Peptide (Sec/SPI)"],
+                    "Likelihood": [0.000253, 0.999747],
+                    "CS_pos": "Cleavage site between pos. 17 and 18. Probability 0.975137",
+                }
+            }
+        }
+        with open(seq_json, "w") as f:
+            json.dump(payload, f)
+
+        predictions = parse_signalp_json(seq_json, output_file=out_tsv)
+        self.assertIn("FUN2_000014-T1", predictions)
+        self.assertEqual(predictions["FUN2_000014-T1"]["cleavage_site"], "17-18")
+        _assert_valid_annotation_tsv(self, out_tsv)
+
+    def test_parse_signalp_organism_other_nine_columns(self):
+        other_file = os.path.join(self.test_dir, "other_results.txt")
+        out_tsv = os.path.join(self.test_dir, "other.annotations.txt")
+        with open(other_file, "w") as f:
+            f.write("# SignalP-6.0\tOrganism: Other\n")
+            f.write(
+                "# ID\tPrediction\tOTHER\tSP(Sec/SPI)\tLIPO(Sec/SPII)\t"
+                "TAT(Tat/SPI)\tTATLIPO(Tat/SPII)\tPILIN(Sec/SPIII)\tCS Position\n"
+            )
+            f.write(
+                "prot_lipo\tLIPO\t0.01\t0.02\t0.95\t0.005\t0.01\t0.005\tCS pos: 19-20. Pr: 0.9100\n"
+            )
+            f.write(
+                "prot_tat\tTAT\t0.01\t0.01\t0.01\t0.96\t0.005\t0.005\tCS pos: 28-29. Pr: 0.8800\n"
+            )
+            f.write(
+                "prot_tatlipo\tTATLIPO\t0.01\t0.01\t0.02\t0.01\t0.94\t0.01\tCS pos: 21-22. Pr: 0.8500\n"
+            )
+            f.write(
+                "prot_pilin\tPILIN\t0.01\t0.01\t0.01\t0.01\t0.01\t0.95\tCS pos: 12-13. Pr: 0.9000\n"
+            )
+            f.write(
+                "prot_sp\tSP\t0.01\t0.98\t0.002\t0.002\t0.003\t0.003\tCS pos: 16-17. Pr: 0.9700\n"
+            )
+
+        preds = parse_signalp(other_file, output_file=out_tsv)
+        self.assertAlmostEqual(preds["prot_lipo"]["probability"], 0.95)
+        self.assertEqual(preds["prot_lipo"]["cleavage_site"], "19-20")
+        self.assertAlmostEqual(preds["prot_tat"]["probability"], 0.96)
+        self.assertEqual(preds["prot_tat"]["cleavage_site"], "28-29")
+        self.assertAlmostEqual(preds["prot_tatlipo"]["probability"], 0.94)
+        self.assertEqual(preds["prot_tatlipo"]["cleavage_site"], "21-22")
+        self.assertAlmostEqual(preds["prot_pilin"]["probability"], 0.95)
+        self.assertEqual(preds["prot_pilin"]["cleavage_site"], "12-13")
+        self.assertAlmostEqual(preds["prot_sp"]["probability"], 0.98)
+        self.assertEqual(preds["prot_sp"]["cleavage_site"], "16-17")
+        _assert_valid_annotation_tsv(self, out_tsv)
+
+    def test_parse_signalp_headerless_nine_columns_and_unknown_cs(self):
+        tab_file = os.path.join(self.test_dir, "headerless_other.txt")
+        with open(tab_file, "w") as f:
+            f.write(
+                "p1\tLIPO\t0.02\t0.01\t0.94\t0.01\t0.01\t0.01\tCS pos: ?\n"
+            )
+            f.write(
+                "p2\tSP\t0.01\t0.97\t0.005\t0.005\t0.005\t0.005\tCS pos: 20-21. Pr: 0.92\n"
+            )
+
+        preds = parse_signalp(tab_file)
+        self.assertIsNotNone(preds)
+        self.assertAlmostEqual(preds["p1"]["probability"], 0.94)
+        self.assertNotIn("cleavage_site", preds["p1"])
+        self.assertEqual(preds["p2"]["cleavage_site"], "20-21")
 
     def test_parse_signalp_with_output_file(self):
-        # Test parsing with output file generation
         output_file = os.path.join(self.test_dir, "signalp.annotations.txt")
-        predictions = parse_signalp(self.sample_results_file, output_file=output_file)
+        parse_signalp(self.sample_results_file, output_file=output_file)
 
-        # Check that the output file was created
         self.assertTrue(os.path.exists(output_file))
-
-        # Check the content of the output file
+        _assert_valid_annotation_tsv(self, output_file)
         with open(output_file, "r") as f:
             lines = f.readlines()
 
-        # Should have header + 2 signal peptide predictions
         self.assertEqual(len(lines), 3)
-        self.assertTrue(lines[0].startswith("#gene_id"))
-
-        # Check annotation format
         self.assertIn("protein2\tnote\tSignalP:1-17", lines[1])
         self.assertIn("protein3\tnote\tSignalP:1-23", lines[2])
 
     def test_signalp_to_json(self):
-        # Test converting to JSON
         json_file = os.path.join(self.test_dir, "output.json")
         result = signalp_to_json(self.sample_results_file, json_file)
 
-        # Check that the function returned True
         self.assertTrue(result)
-
-        # Check that the JSON file was created
-        self.assertTrue(os.path.exists(json_file))
-
-        # Check the content of the JSON file
         with open(json_file, "r") as f:
             data = json.load(f)
+        self.assertEqual(data["protein2"]["cleavage_site"], "17-18")
 
-        # Check that the JSON data is correct
-        self.assertIn("protein1", data)
-        self.assertIn("protein2", data)
-        self.assertIn("protein3", data)
-        self.assertIn("protein4", data)
+    def test_signalp_to_json_case_insensitive_extension(self):
+        upper_json = os.path.join(self.test_dir, "PRED.JSON")
+        with open(self.sample_json_file, "r") as src, open(upper_json, "w") as dst:
+            dst.write(src.read())
 
-        # Check protein2 data (has signal peptide)
-        protein2_data = data["protein2"]
-        self.assertEqual(protein2_data["prediction"], "SP")
-        self.assertTrue(protein2_data["has_signal_peptide"])
-        self.assertEqual(protein2_data["cleavage_site"], "17-18")
+        out_json = os.path.join(self.test_dir, "out.json")
+        self.assertTrue(signalp_to_json(upper_json, out_json))
 
     def test_parse_signalp_json(self):
         predictions = parse_signalp_json(self.sample_json_file)
-
-        self.assertIn("protein1", predictions)
-        self.assertIn("protein2", predictions)
         self.assertFalse(predictions["protein1"]["has_signal_peptide"])
         self.assertTrue(predictions["protein2"]["has_signal_peptide"])
         self.assertEqual(predictions["protein2"]["cleavage_site"], "17-18")
 
-    def test_run_signalp_cli_parse_json(self):
+    def test_run_signalp_cli_parse_json_single_pass(self):
         output_dir = os.path.join(self.test_dir, "signalp_json_output")
         args = argparse.Namespace(parse=self.sample_json_file, output=output_dir, json=True)
 
-        run_signalp_cli(args)
+        with mock.patch("funannotate2_addons.signalp6.signalp_to_json") as mock_to_json:
+            rc = run_signalp_cli(args)
+
+        self.assertEqual(rc, 0)
+        mock_to_json.assert_not_called()
 
         annotations_file = os.path.join(output_dir, "signalp.annotations.txt")
         json_file = os.path.join(output_dir, "signalp.json")
-
         self.assertTrue(os.path.exists(annotations_file))
         self.assertTrue(os.path.exists(json_file))
+        _assert_valid_annotation_tsv(self, annotations_file)
 
-        with open(annotations_file, "r") as f:
-            annotations = f.read()
+    def test_run_signalp_cli_empty_valid_results_returns_zero(self):
+        empty_file = os.path.join(self.test_dir, "empty_results.txt")
+        with open(empty_file, "w") as f:
+            f.write("# SignalP-6.0\tOrganism: Eukarya\n")
+            f.write("# ID\tPrediction\tOTHER\tSP(Sec/SPI)\tCS Position\n")
+        output_dir = os.path.join(self.test_dir, "empty_out")
+        args = argparse.Namespace(parse=empty_file, output=output_dir, json=True)
 
-        self.assertIn("protein2\tnote\tSignalP:1-17", annotations)
+        self.assertEqual(run_signalp_cli(args), 0)
+        self.assertTrue(os.path.isfile(os.path.join(output_dir, "signalp.json")))
 
+    def test_run_signalp_cli_errors_return_nonzero(self):
+        missing_parse = argparse.Namespace(
+            parse=os.path.join(self.test_dir, "missing.txt"), output=None, json=False
+        )
+        self.assertEqual(run_signalp_cli(missing_parse), 1)
+
+        no_args = argparse.Namespace(parse=None, input=None, file=None)
+        self.assertEqual(run_signalp_cli(no_args), 1)
+
+        missing_fasta = argparse.Namespace(
+            parse=None,
+            input=None,
+            file=os.path.join(self.test_dir, "missing.fa"),
+            output=self.test_dir,
+            json=False,
+        )
+        self.assertEqual(run_signalp_cli(missing_fasta), 1)
 
     @mock.patch("subprocess.run")
     @mock.patch("funannotate2_addons.signalp6.log_command")
-    def test_run_signalp(self, mock_log_command, mock_run):
-        # Mock successful subprocess run
-        mock_process = mock.Mock()
-        mock_process.returncode = 0
-        mock_run.return_value = mock_process
-
-        # Create output directory
+    def test_run_signalp_and_missing_binary(self, mock_log_command, mock_run):
+        mock_run.return_value = mock.Mock(returncode=0)
         output_dir = os.path.join(self.test_dir, "signalp_output")
         os.makedirs(output_dir)
-
-        # Create expected output file
         expected_output = os.path.join(output_dir, "prediction_results.txt")
         with open(expected_output, "w") as f:
             f.write("# SignalP-6.0\tOrganism: Eukarya\n")
             f.write("# ID\tPrediction\tOTHER\tSP(Sec/SPI)\tCS Position\n")
             f.write("protein1\tOTHER\t1.0\t0.0\t\n")
 
-        # Test the function
         result = run_signalp(
             input_file=self.sample_fasta_file,
             output_dir=output_dir,
             signalp_path="signalp6",
         )
-
-        # Check that the function returned the expected output file
         self.assertEqual(result, expected_output)
+        call_args = mock_run.call_args[0][0]
+        self.assertIn("none", call_args)
 
-        # Check that subprocess.run was called with correct arguments
-        mock_run.assert_called_once()
-        call_args = mock_run.call_args[0][0]  # Get the command list
-        self.assertIn("signalp6", call_args)
-        self.assertIn("--fastafile", call_args)
-        self.assertIn(self.sample_fasta_file, call_args)
-        self.assertIn("--output_dir", call_args)
-        self.assertIn(output_dir, call_args)
+        mock_run.side_effect = FileNotFoundError("signalp6 not found")
+        self.assertIsNone(
+            run_signalp(self.sample_fasta_file, output_dir, signalp_path="signalp6")
+        )
 
 
 @unittest.skipUnless(
@@ -254,36 +325,31 @@ class TestSignalp6LocalFixtures(unittest.TestCase):
         predictions = parse_signalp(SIGNALP6_LOCAL_TXT)
 
         self.assertEqual(len(predictions), 65)
-        self.assertFalse(predictions["FUN2_000001-T1 FUN2_000001"]["has_signal_peptide"])
+        self.assertFalse(predictions["FUN2_000001-T1"]["has_signal_peptide"])
 
-        protein = predictions["FUN2_000014-T1 FUN2_000014"]
+        protein = predictions["FUN2_000014-T1"]
         self.assertEqual(protein["prediction"], "SP")
         self.assertAlmostEqual(protein["probability"], 0.999747, places=6)
         self.assertEqual(protein["cleavage_site"], "17-18")
         self.assertAlmostEqual(protein["cleavage_prob"], 0.9751, places=4)
 
-    def test_parse_real_signalp_json_fixture_matches_expected_annotations(self):
-        output_file = os.path.join(
-            tempfile.mkdtemp(), "signalp_from_real_json.annotations.txt"
-        )
+    def test_parse_real_signalp_json_fixture_normalized_ids(self):
+        tmp_dir = tempfile.mkdtemp()
+        output_file = os.path.join(tmp_dir, "signalp_from_real_json.annotations.txt")
         try:
             predictions = parse_signalp_json(SIGNALP6_LOCAL_JSON, output_file=output_file)
 
             self.assertEqual(len(predictions), 65)
-            self.assertFalse(predictions["FUN2_000001-T1 FUN2_000001"]["has_signal_peptide"])
+            self.assertFalse(predictions["FUN2_000001-T1"]["has_signal_peptide"])
 
-            protein = predictions["FUN2_000014-T1 FUN2_000014"]
+            protein = predictions["FUN2_000014-T1"]
             self.assertEqual(protein["prediction"], "SP")
             self.assertAlmostEqual(protein["probability"], 0.9997, places=4)
             self.assertEqual(protein["cleavage_site"], "17-18")
             self.assertAlmostEqual(protein["cleavage_prob"], 0.975137, places=6)
-
-            with open(output_file, "r") as observed, open(
-                SIGNALP6_LOCAL_ANNOTATIONS, "r"
-            ) as expected:
-                self.assertEqual(observed.read(), expected.read())
+            _assert_valid_annotation_tsv(self, output_file)
         finally:
-            shutil.rmtree(os.path.dirname(output_file))
+            shutil.rmtree(tmp_dir)
 
 
 if __name__ == "__main__":

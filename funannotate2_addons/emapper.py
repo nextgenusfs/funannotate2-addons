@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 
-import os
-import sys
-import subprocess
 import argparse
+import itertools
 import json
-from packaging import version
-from .log import startLogging
-from .utils import (
-    get_default_output_dir,
-    get_input_file,
-    log_command,
-)
+import logging
+import os
+import re
+import subprocess
 
-# Initialize logger at module level
-logger = startLogging()
+from packaging import version
+
+from .help_formatter import MyHelpFormatter
+from .log import _clear_handlers, startLogging
+from .utils import get_default_output_dir, get_input_file, log_command
+
+logger = logging.getLogger(__name__)
+
+_VERSION_LINE_RE = re.compile(r"^#+\s*emapper-(\S+)")
+_GO_ID_RE = re.compile(r"GO:\d+", re.IGNORECASE)
+_KNOWN_OG_PREFIXES = ("COG", "KOG", "arCOG", "ENOG")
+_VALID_GENE_NAME_RE = re.compile(r"[a-zA-Z]")
 
 
 def get_version(emapper_path):
@@ -30,12 +35,11 @@ def get_version(emapper_path):
     try:
         cmd = [emapper_path, "--version"]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        # Parse version from output
         for line in proc.stdout.split("\n"):
             if line.startswith("emapper-"):
-                return line.split("emapper-")[1].strip()
+                return line.split("emapper-", 1)[1].strip()
         return None
-    except subprocess.SubprocessError as e:
+    except (subprocess.SubprocessError, OSError) as e:
         logger.error(f"Error getting eggnog-mapper version: {e}")
         return None
 
@@ -60,7 +64,7 @@ def run_emapper(
     seed_orthologs=None,
     report_orthologs=False,
     go_evidence=None,
-    pfam_realign=False,
+    pfam_realign=None,
     seed_ortholog_score=None,
     seed_ortholog_evalue=None,
     query_cover=None,
@@ -74,53 +78,36 @@ def run_emapper(
     subject_sgcov=None,
 ):
     """
-    Run eggnog-mapper on a protein FASTA file.
-
-    Args:
-        input_file (str): Path to input protein FASTA file
-        output_prefix (str): Prefix for output files
-        emapper_path (str): Path to emapper.py executable
-        cpu (int): Number of CPU cores to use
-        database (str): Specify the target database for sequence searches
-        data_dir (str): Directory with eggnog-mapper databases
-        temp_dir (str): Where temporary files are created
-        resume (bool): Continue previous run
-        override (bool): Override existing output files
-        mode (str): Search mode (diamond, hmmer)
-        tax_scope (str): Taxonomic scope for orthology assignment
-        target_orthologs (str): Type of orthologs to use for functional transfer
-        sensmode (str): Diamond sensitivity mode
-        no_annot (bool): Skip functional annotation, reporting only orthologs
-        no_search (bool): Skip sequence search, use existing hits file
-        dmnd_db (str): Path to diamond database
-        seed_orthologs (str): Path to seed orthologs file
-        report_orthologs (bool): Include NOG alignments in output
-        go_evidence (str): Filter GO terms by evidence
-        pfam_realign (bool): Realign PFAM domains
-        seed_ortholog_score (float): Min score for seed orthologs
-        seed_ortholog_evalue (float): Max E-value for seed orthologs
-        query_cover (float): Min query coverage
-        subject_cover (float): Min subject coverage
-        matrix (str): Scoring matrix
-        gapopen (int): Gap open penalty
-        gapextend (int): Gap extend penalty
-        evalue (float): Max E-value
-        pident (float): Min percent identity
-        query_sgcov (float): Min query segment coverage
-        subject_sgcov (float): Min subject segment coverage
+    Run eggnog-mapper on a protein FASTA file or existing seed orthologs table.
 
     Returns:
-        str: Path to the annotations output file
+        str: Path to the annotations output file (or seed orthologs file when ``no_annot=True``)
     """
-    # Check if input file exists
-    if not os.path.isfile(input_file):
+    effective_mode = "no_search" if no_search else mode
+
+    if effective_mode != "no_search":
+        if not input_file or not os.path.isfile(input_file):
+            logger.error(f"Input file not found: {input_file}")
+            return None
+    elif input_file and not os.path.isfile(input_file):
         logger.error(f"Input file not found: {input_file}")
         return None
 
-    # Build command
-    cmd = [emapper_path, "-i", input_file, "--output", output_prefix, "--cpu", str(cpu)]
+    output_dir = os.path.dirname(output_prefix)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
 
-    # Add optional arguments
+    if query_sgcov is not None or subject_sgcov is not None:
+        logger.warning(
+            "Ignoring unsupported eggnog-mapper options query_sgcov/subject_sgcov"
+        )
+
+    cmd = [emapper_path]
+    if input_file:
+        cmd.extend(["-i", input_file])
+
+    cmd.extend(["--output", output_prefix, "--cpu", str(cpu)])
+
     if database:
         cmd.extend(["--database", database])
     if data_dir:
@@ -131,28 +118,28 @@ def run_emapper(
         cmd.append("--resume")
     if override:
         cmd.append("--override")
-    if mode:
-        cmd.extend(["-m", mode])
+    if effective_mode:
+        cmd.extend(["-m", effective_mode])
     if tax_scope:
         cmd.extend(["--tax_scope", tax_scope])
     if target_orthologs:
         cmd.extend(["--target_orthologs", target_orthologs])
-    if sensmode:
+    if sensmode and effective_mode == "diamond":
         cmd.extend(["--sensmode", sensmode])
     if no_annot:
         cmd.append("--no_annot")
-    if no_search:
-        cmd.append("--no_search")
     if dmnd_db:
         cmd.extend(["--dmnd_db", dmnd_db])
     if seed_orthologs:
-        cmd.extend(["--seed_orthologs", seed_orthologs])
+        cmd.extend(["--annotate_hits_table", seed_orthologs])
     if report_orthologs:
         cmd.append("--report_orthologs")
     if go_evidence:
         cmd.extend(["--go_evidence", go_evidence])
-    if pfam_realign:
-        cmd.append("--pfam_realign")
+    if pfam_realign is True:
+        cmd.extend(["--pfam_realign", "realign"])
+    elif isinstance(pfam_realign, str) and pfam_realign.lower() != "none":
+        cmd.extend(["--pfam_realign", pfam_realign])
     if seed_ortholog_score is not None:
         cmd.extend(["--seed_ortholog_score", str(seed_ortholog_score)])
     if seed_ortholog_evalue is not None:
@@ -171,21 +158,25 @@ def run_emapper(
         cmd.extend(["--evalue", str(evalue)])
     if pident is not None:
         cmd.extend(["--pident", str(pident)])
-    if query_sgcov is not None:
-        cmd.extend(["--query_sgcov", str(query_sgcov)])
-    if subject_sgcov is not None:
-        cmd.extend(["--subject_sgcov", str(subject_sgcov)])
 
-    # Run command and log it to the terminal
     log_command(cmd)
     try:
-        # Redirect stdout and stderr to the log file
         log_file = f"{output_prefix}.emapper.log"
         with open(log_file, "w") as log_fh:
             logger.info(f"Redirecting eggnog-mapper output to {log_file}")
             subprocess.run(cmd, check=True, stdout=log_fh, stderr=log_fh)
 
-        # Return path to annotations file
+        if no_annot:
+            for suffix in (".emapper.seed_orthologs", ".emapper.hits"):
+                candidate = f"{output_prefix}{suffix}"
+                if os.path.isfile(candidate):
+                    logger.info(f"eggnog-mapper completed successfully: {candidate}")
+                    return candidate
+            logger.error(
+                f"eggnog-mapper seed orthologs/hits output not found for prefix: {output_prefix}"
+            )
+            return None
+
         annotations_file = f"{output_prefix}.emapper.annotations"
         if os.path.isfile(annotations_file):
             logger.info(f"eggnog-mapper completed successfully: {annotations_file}")
@@ -193,9 +184,172 @@ def run_emapper(
         else:
             logger.error(f"eggnog-mapper output file not found: {annotations_file}")
             return None
-    except subprocess.SubprocessError as e:
+    except (subprocess.SubprocessError, OSError) as e:
         logger.error(f"Error running eggnog-mapper: {e}")
         return None
+
+
+def _parse_version_safe(version_str):
+    if not version_str:
+        return None
+    try:
+        return version.parse(version_str)
+    except version.InvalidVersion:
+        logger.debug(f"Could not parse eggNOG-mapper version string: {version_str}")
+        return None
+
+
+def _detect_eggnog_header_and_version(input_file):
+    """
+    Scan the comment header block of an eggnog-mapper annotations file once to
+    detect both its version string and column indices.
+
+    Returns:
+        tuple: (indices_dict, emapper_version)
+    """
+    indices = {
+        "query": None,
+        "seed_ortholog": None,
+        "og": None,
+        "max_annot_lvl": None,
+        "gene": None,
+        "cog": None,
+        "desc": None,
+        "go": None,
+        "ec": None,
+    }
+    emapper_version = None
+    comment_header_lines = []
+
+    with open(input_file, "r") as f:
+        for line in f:
+            if not line.startswith("#"):
+                break
+            stripped = line.rstrip("\r\n")
+            ver_match = _VERSION_LINE_RE.match(stripped)
+            if ver_match and emapper_version is None:
+                emapper_version = ver_match.group(1).strip()
+            if "\t" in stripped and not stripped.startswith("##"):
+                comment_header_lines.append(stripped)
+
+    exact_map = {
+        "query": "query",
+        "query_name": "query",
+        "seed_ortholog": "seed_ortholog",
+        "seed_eggnog_ortholog": "seed_ortholog",
+        "eggnog_ogs": "og",
+        "eggnog ogs": "og",
+        "max_annot_lvl": "max_annot_lvl",
+        "best_tax_level": "max_annot_lvl",
+        "preferred_name": "gene",
+        "cog_category": "cog",
+        "cog cat": "cog",
+        "description": "desc",
+        "eggnog free text desc.": "desc",
+        "gos": "go",
+        "go": "go",
+        "ec": "ec",
+    }
+
+    # Exact header pass
+    for raw_header in comment_header_lines:
+        header = raw_header.lstrip("#").lstrip().split("\t")
+        candidate = dict(indices)
+        for i, col in enumerate(header):
+            key = exact_map.get(col.strip().lower())
+            if key is not None and candidate[key] is None:
+                candidate[key] = i
+        if candidate["query"] is not None:
+            logger.debug(f"Found header: {header}")
+            return candidate, emapper_version
+
+    # Flexible header pass (runs even when no version comment is present)
+    for raw_header in comment_header_lines:
+        header = raw_header.lstrip("#").lstrip().split("\t")
+        logger.debug(f"Trying alternative header: {header}")
+        candidate = dict(indices)
+        for i, col in enumerate(header):
+            col_lower = col.strip().lower()
+            if candidate["query"] is None and (
+                col_lower == "query" or "query" in col_lower
+            ):
+                candidate["query"] = i
+            elif candidate["cog"] is None and (
+                "cog" in col_lower and ("category" in col_lower or "cat" in col_lower)
+            ):
+                candidate["cog"] = i
+            elif candidate["max_annot_lvl"] is None and (
+                "max_annot" in col_lower or "best_tax" in col_lower
+            ):
+                candidate["max_annot_lvl"] = i
+            elif candidate["seed_ortholog"] is None and (
+                col_lower == "seed_ortholog"
+                or "seed" in col_lower
+                or "ortholog" in col_lower
+            ):
+                candidate["seed_ortholog"] = i
+            elif candidate["og"] is None and (
+                "eggnog_og" in col_lower
+                or "eggnog og" in col_lower
+                or col_lower in ("og", "ogs")
+            ):
+                candidate["og"] = i
+            elif candidate["gene"] is None and (
+                "preferred" in col_lower or col_lower in ("gene", "gene_name", "name")
+            ):
+                candidate["gene"] = i
+            elif candidate["desc"] is None and (
+                col_lower == "description" or "desc" in col_lower
+            ):
+                candidate["desc"] = i
+            elif candidate["go"] is None and col_lower in ("gos", "go", "go_terms"):
+                candidate["go"] = i
+            elif candidate["ec"] is None and (
+                col_lower == "ec" or col_lower.startswith("ec_")
+            ):
+                candidate["ec"] = i
+        if candidate["query"] is not None:
+            return candidate, emapper_version
+
+    # Headerless fallback based on version
+    if indices["query"] is None and emapper_version:
+        logger.warning(
+            f"No header found in {input_file}, guessing based on version {emapper_version}"
+        )
+        ver_obj = _parse_version_safe(emapper_version)
+        if ver_obj is not None and ver_obj < version.parse("2.0.0"):
+            indices.update(
+                {"query": 0, "seed_ortholog": 1, "og": 4, "gene": 5, "cog": 6, "desc": 7}
+            )
+        elif ver_obj is not None and ver_obj < version.parse("2.1.2"):
+            indices.update(
+                {
+                    "query": 0,
+                    "seed_ortholog": 1,
+                    "og": 4,
+                    "gene": 5,
+                    "cog": 6,
+                    "desc": 7,
+                    "ec": 13,
+                }
+            )
+        else:
+            # eggNOG-mapper v2.1.2+ default 21-column TSV layout
+            indices.update(
+                {
+                    "query": 0,
+                    "seed_ortholog": 1,
+                    "og": 4,
+                    "max_annot_lvl": 5,
+                    "cog": 6,
+                    "desc": 7,
+                    "gene": 8,
+                    "go": 9,
+                    "ec": 10,
+                }
+            )
+
+    return indices, emapper_version
 
 
 def get_eggnog_headers(input_file):
@@ -209,138 +363,85 @@ def get_eggnog_headers(input_file):
         tuple: Indices for query_name, seed_ortholog, ortholog_group, gene_name,
                COG_category, description, EC_number
     """
-    # Default indices (None means not found)
-    query_idx, seed_ortholog_idx, og_idx, gene_idx = None, None, None, None
-    cog_idx, desc_idx, ec_idx = None, None, None
+    indices, _ = _detect_eggnog_header_and_version(input_file)
+    return (
+        indices["query"],
+        indices["seed_ortholog"],
+        indices["og"],
+        indices["gene"],
+        indices["cog"],
+        indices["desc"],
+        indices["ec"],
+    )
 
-    # Get eggnog-mapper version from file
-    emapper_version = None
-    with open(input_file, "r") as f:
-        for line in f:
-            if line.startswith(("# emapper-", "## emapper-")):
-                emapper_version = line.split("emapper-")[1].split()[0].strip()
+
+def _extract_nog_id(og_field, max_annot_lvl=None, prefix="ENOG50"):
+    """Extract the most informative orthologous group ID without corrupting COG/KOG/ENOG prefixes."""
+    if not og_field:
+        return None
+
+    entries = [part.strip() for part in og_field.split(",") if part.strip()]
+    if not entries:
+        return None
+
+    selected_acc = None
+    target_tax = str(max_annot_lvl).strip() if max_annot_lvl else ""
+
+    if target_tax:
+        target_taxid = target_tax.split("|", 1)[0]
+        for entry in entries:
+            if "@" in entry:
+                acc, tax = entry.split("@", 1)
+                tax_id = tax.split("|", 1)[0]
+                if tax == target_tax or tax_id == target_taxid:
+                    selected_acc = acc.strip()
+                    break
+            elif target_taxid in entry:
+                selected_acc = entry.split("|", 1)[0].strip()
                 break
 
-    # Parse header line
-    with open(input_file, "r") as f:
-        for line in f:
-            if line.startswith("#query") or line.startswith("# query"):
-                # This is the header line
-                # Handle both formats: "#query" and "# query"
-                header = line.strip()
-                if header.startswith("# "):
-                    header = header[2:]
-                elif header.startswith("#"):
-                    header = header[1:]
-                header = header.split("\t")
-
-                # Log the header for debugging
-                logger.debug(f"Found header: {header}")
-
-                # Find indices for each column
-                for i, col in enumerate(header):
-                    if col == "query":
-                        query_idx = i
-                    elif col == "seed_ortholog":
-                        seed_ortholog_idx = i
-                    elif col == "eggNOG_OGs":
-                        og_idx = i
-                    elif col == "Preferred_name":
-                        gene_idx = i
-                    elif col == "COG_category":
-                        cog_idx = i
-                    elif col == "Description":
-                        desc_idx = i
-                    elif col == "EC":
-                        ec_idx = i
+    if not selected_acc:
+        # Prefer the most specific (last) '@' entry in eggNOG_OGs
+        for entry in reversed(entries):
+            if "@" in entry:
+                selected_acc = entry.split("@", 1)[0].strip()
                 break
 
-    # If no header found, try to guess based on version
-    if query_idx is None and emapper_version:
-        logger.warning(
-            f"No header found in {input_file}, guessing based on version {emapper_version}"
-        )
+    if not selected_acc:
+        return None
 
-        # Try to read the header line again with more flexible matching
-        with open(input_file, "r") as f:
-            for line in f:
-                if line.startswith("#") and "\t" in line and not line.startswith("##"):
-                    # This might be the header line
-                    header = line.strip()
-                    if header.startswith("# "):
-                        header = header[2:]
-                    elif header.startswith("#"):
-                        header = header[1:]
-                    header = header.split("\t")
+    if selected_acc.startswith(_KNOWN_OG_PREFIXES):
+        return selected_acc
+    return f"{prefix}{selected_acc}"
 
-                    logger.debug(f"Trying alternative header: {header}")
 
-                    # Try to find columns with more flexible matching
-                    for i, col in enumerate(header):
-                        if col.lower() == "query" or "query" in col.lower():
-                            query_idx = i
-                            logger.debug(f"Found query column at index {i}: {col}")
-                        elif (
-                            col.lower() == "seed_ortholog"
-                            or "seed" in col.lower()
-                            or "ortholog" in col.lower()
-                        ):
-                            seed_ortholog_idx = i
-                            logger.debug(
-                                f"Found seed_ortholog column at index {i}: {col}"
-                            )
-                        elif "eggnog" in col.lower() or "og" in col.lower():
-                            og_idx = i
-                            logger.debug(f"Found eggNOG_OGs column at index {i}: {col}")
-                        elif "preferred" in col.lower() or "name" in col.lower():
-                            gene_idx = i
-                            logger.debug(
-                                f"Found Preferred_name column at index {i}: {col}"
-                            )
-                        elif "cog" in col.lower() and "category" in col.lower():
-                            cog_idx = i
-                            logger.debug(
-                                f"Found COG_category column at index {i}: {col}"
-                            )
-                        elif col.lower() == "description" or "desc" in col.lower():
-                            desc_idx = i
-                            logger.debug(
-                                f"Found Description column at index {i}: {col}"
-                            )
-                        elif col.lower() == "ec" or "ec_" in col.lower():
-                            ec_idx = i
-                            logger.debug(f"Found EC column at index {i}: {col}")
+def _col(fields, idx):
+    if idx is not None and idx < len(fields):
+        return fields[idx]
+    return None
 
-                    if query_idx is not None:
-                        break
 
-        # If still no header found, use default indices based on version
-        if query_idx is None:
-            logger.warning(
-                f"Still no header found, using default indices for version {emapper_version}"
-            )
+def _write_emapper_json(annotations, output_file):
+    json_output = {}
+    for query, annot in annotations.items():
+        json_output[query] = {
+            "seed_ortholog": annot.get("seed_ortholog"),
+            "eggnog_ogs": annot.get("eggnog_ogs"),
+            "nog_id": annot.get("nog_id"),
+            "gene_name": annot.get("gene_name"),
+            "cog_category": annot.get("cog_category"),
+            "description": annot.get("description"),
+            "ec_number": annot.get("ec_number"),
+            "go_terms": annot.get("go_terms", []),
+        }
 
-            # Web-based eggnog mapper has no header
-            if version.parse(emapper_version) < version.parse("2.0.0"):
-                # Old web-based format
-                query_idx, seed_ortholog_idx = 0, 1
-                og_idx, gene_idx = 4, 5
-                cog_idx, desc_idx = 6, 7
-                ec_idx = None
-            elif version.parse(emapper_version) < version.parse("2.1.2"):
-                # Version < 2.1.2
-                query_idx, seed_ortholog_idx = 0, 1
-                og_idx, gene_idx = 4, 5
-                cog_idx, desc_idx = 6, 7
-                ec_idx = 13
-            else:
-                # Version >= 2.1.2
-                query_idx, seed_ortholog_idx = 0, 1
-                og_idx, gene_idx = 4, 5
-                cog_idx, desc_idx = 6, 7
-                ec_idx = 13
-
-    return query_idx, seed_ortholog_idx, og_idx, gene_idx, cog_idx, desc_idx, ec_idx
+    try:
+        with open(output_file, "w") as f:
+            json.dump(json_output, f, indent=2)
+        return True
+    except OSError as e:
+        logger.error(f"Error writing JSON annotations to {output_file}: {e}")
+        return False
 
 
 def parse_emapper_annotations(input_file, output_file=None, gene_dict=None):
@@ -355,22 +456,32 @@ def parse_emapper_annotations(input_file, output_file=None, gene_dict=None):
     Returns:
         dict: Dictionary of annotations keyed by gene ID
     """
-    # Get column indices
-    query_idx, seed_ortholog_idx, og_idx, gene_idx, cog_idx, desc_idx, ec_idx = (
-        get_eggnog_headers(input_file)
-    )
+    if not os.path.isfile(input_file):
+        logger.error(f"Input file not found: {input_file}")
+        return None
 
-    # Log the indices for debugging
+    indices, emapper_version = _detect_eggnog_header_and_version(input_file)
+    query_idx = indices["query"]
+    seed_ortholog_idx = indices["seed_ortholog"]
+    og_idx = indices["og"]
+    max_annot_lvl_idx = indices["max_annot_lvl"]
+    gene_idx = indices["gene"]
+    cog_idx = indices["cog"]
+    desc_idx = indices["desc"]
+    go_idx = indices["go"]
+    ec_idx = indices["ec"]
+
     logger.debug(
-        f"Column indices: query={query_idx}, seed_ortholog={seed_ortholog_idx}, og={og_idx}, gene={gene_idx}, cog={cog_idx}, desc={desc_idx}, ec={ec_idx}"
+        f"Column indices: query={query_idx}, seed_ortholog={seed_ortholog_idx}, "
+        f"og={og_idx}, max_annot_lvl={max_annot_lvl_idx}, gene={gene_idx}, "
+        f"cog={cog_idx}, desc={desc_idx}, go={go_idx}, ec={ec_idx}"
     )
 
     if query_idx is None:
         logger.error(f"Could not determine column indices for {input_file}")
-        # Try to read the first few lines of the file to help with debugging
         try:
             with open(input_file, "r") as f:
-                first_lines = [next(f) for _ in range(10) if f]
+                first_lines = list(itertools.islice(f, 10))
                 logger.debug(
                     f"First few lines of {input_file}:\n{''.join(first_lines)}"
                 )
@@ -378,34 +489,12 @@ def parse_emapper_annotations(input_file, output_file=None, gene_dict=None):
             logger.debug(f"Error reading file for debugging: {e}")
         return None
 
-    # Try to determine eggNOG version from file
-    emapper_version = None
-    prefix = "ENOG50"  # Default prefix if we can't determine it
-    with open(input_file, "r") as f:
-        for line in f:
-            if line.startswith(("# emapper-", "## emapper-")):
-                emapper_version = line.split("emapper-")[1].split()[0].strip()
-                break
-
     logger.debug(f"Detected eggNOG-mapper version: {emapper_version}")
+    ver_obj = _parse_version_safe(emapper_version)
+    version_lt_2 = ver_obj is not None and ver_obj < version.parse("2.0.0")
+    logger.debug(f"Version < 2.0.0: {version_lt_2}")
 
-    # Determine version for parsing logic
-    if emapper_version:
-        from packaging import version as pkg_version
-
-        version_obj = pkg_version.parse(emapper_version)
-        version_lt_2 = version_obj < pkg_version.parse("2.0.0")
-        version_lt_212 = version_obj < pkg_version.parse("2.1.2")
-    else:
-        # Default to latest version behavior if we can't determine
-        version_lt_2 = False
-        version_lt_212 = False
-
-    logger.debug(f"Version < 2.0.0: {version_lt_2}, Version < 2.1.2: {version_lt_212}")
-
-    # Parse annotations
     annotations = {}
-    definitions = {}  # Store NOG definitions
     line_count = 0
     parsed_count = 0
     error_count = 0
@@ -414,217 +503,102 @@ def parse_emapper_annotations(input_file, output_file=None, gene_dict=None):
         for line_num, line in enumerate(f, 1):
             line_count += 1
 
-            # Skip comment lines
             if line.startswith("#"):
                 continue
 
-            # Skip empty lines
-            if not line.strip():
+            raw_line = line.rstrip("\r\n")
+            if not raw_line.strip():
                 continue
 
             try:
-                fields = line.strip().split("\t")
-                # Replace "-" with empty string for easier handling
-                fields = ["" if x == "-" else x for x in fields]
+                fields = ["" if x == "-" else x for x in raw_line.split("\t")]
 
-                # Log the line for debugging if it's one of the first few data lines
                 if parsed_count < 3:
                     logger.debug(f"Line {line_num}: {fields}")
 
-                # Skip if not enough fields
-                max_idx = max(
-                    filter(
-                        None,
-                        [
-                            query_idx,
-                            seed_ortholog_idx,
-                            og_idx,
-                            gene_idx,
-                            cog_idx,
-                            desc_idx,
-                            ec_idx,
-                        ],
-                    )
-                )
-
-                if len(fields) <= max_idx:
+                if query_idx >= len(fields):
                     logger.debug(
-                        f"Line {line_num} has {len(fields)} fields, but need at least {max_idx + 1}"
+                        f"Line {line_num} has {len(fields)} fields, missing query column {query_idx}"
                     )
                     error_count += 1
                     continue
 
-                # Get values with additional error checking
-                try:
-                    query = fields[query_idx] if query_idx is not None else None
-                    if not query:
-                        logger.debug(f"Line {line_num}: Invalid query ID: {query}")
-                        error_count += 1
-                        continue
-
-                    seed_ortholog = (
-                        fields[seed_ortholog_idx]
-                        if seed_ortholog_idx is not None
-                        and seed_ortholog_idx < len(fields)
-                        else None
-                    )
-                    og_field = (
-                        fields[og_idx]
-                        if og_idx is not None and og_idx < len(fields)
-                        else None
-                    )
-                    gene_name = (
-                        fields[gene_idx]
-                        if gene_idx is not None and gene_idx < len(fields)
-                        else None
-                    )
-                    cog_category = (
-                        fields[cog_idx]
-                        if cog_idx is not None and cog_idx < len(fields)
-                        else None
-                    )
-                    description = (
-                        fields[desc_idx]
-                        if desc_idx is not None and desc_idx < len(fields)
-                        else None
-                    )
-                    ec_number = (
-                        fields[ec_idx]
-                        if ec_idx is not None
-                        and ec_idx < len(fields)
-                        and ec_idx < len(fields)
-                        else None
-                    )
-
-                    # Take only the first sentence of the description if it contains multiple sentences
-                    if description and ". " in description:
-                        description = description.split(". ")[0]
-
-                    # Parse orthologous groups more carefully based on version
-                    nog_id = None
-                    db = None
-
-                    if version_lt_2:  # version < 2.0.0
-                        if og_field:
-                            db = seed_ortholog.split("[")[0] if seed_ortholog else None
-                            ogs = og_field.split(",")
-                            for x in ogs:
-                                if db and db in x:
-                                    nog_id = f"{prefix}{x.split('@')[0]}"
-
-                        # No EC number in older versions
-                        ec_number = None
-
-                    elif version_lt_212:  # version < 2.1.2
-                        if og_field:
-                            try:
-                                nog, db = og_field.split("@")
-                                nog_id = f"{prefix}{nog}"
-                            except ValueError:
-                                # If we can't split, try to get from seed_ortholog
-                                if seed_ortholog and "@" in seed_ortholog:
-                                    ogs = seed_ortholog.split(",")
-                                    if len(ogs) > 1:
-                                        nog, db = ogs[-2].split("@")
-                                        nog_id = f"{prefix}{nog}"
-
-                        # Format EC numbers
-                        if ec_number and "," in ec_number:
-                            # Use common prefix approach
-                            ec_parts = ec_number.split(",")
-                            import os
-
-                            common_prefix = os.path.commonprefix(ec_parts).rstrip(".")
-                            if common_prefix:
-                                ec_number = common_prefix
-
-                    else:  # version >= 2.1.2
-                        if og_field:
-                            db = og_field
-                            ogs = seed_ortholog.split(",") if seed_ortholog else []
-                            for ogx in ogs:
-                                if "@" in ogx:
-                                    nog_acc, taxname = ogx.split("@")
-                                    if taxname == db:
-                                        nog_id = f"{prefix}{nog_acc}"
-
-                        # Format EC numbers
-                        if ec_number and "," in ec_number:
-                            # Use common prefix approach
-                            ec_parts = ec_number.split(",")
-                            import os
-
-                            common_prefix = os.path.commonprefix(ec_parts).rstrip(".")
-                            if common_prefix:
-                                ec_number = common_prefix
-
-                    # If we still don't have a NOG ID, try to extract it from eggNOG_OGs field
-                    if not nog_id and og_field:
-                        # Format is typically: OG@taxid|taxname,OG@taxid|taxname,...
-                        ogs = og_field.split(",")
-                        if ogs and "@" in ogs[0]:
-                            nog = ogs[0].split("@", 1)[0]
-                            nog_id = f"{prefix}{nog}"
-
-                    # Format COG categories properly
-                    formatted_cog = None
-                    if cog_category:
-                        cog_category = cog_category.replace(" ", "")
-                        if len(cog_category) > 1:
-                            formatted_cog = ",".join(list(cog_category))
-                        else:
-                            formatted_cog = cog_category
-
-                    # Store annotations
-                    if query not in annotations:
-                        annotations[query] = {
-                            "seed_ortholog": seed_ortholog,
-                            "eggnog_ogs": og_field,  # Keep the original field
-                            "nog_id": nog_id,  # Store the primary NOG ID
-                            "gene_name": gene_name,
-                            "cog_category": formatted_cog,
-                            "description": description,
-                            "ec_number": ec_number,
-                        }
-
-                        # Store NOG definition for later use
-                        if nog_id and description and nog_id not in definitions:
-                            definitions[nog_id] = description
-
-                    parsed_count += 1
-
-                    # Update gene_dict if provided
-                    if gene_dict is not None and gene_name and description:
-                        if (
-                            not gene_name.startswith("_")
-                            and "_" not in gene_name
-                            and "." not in gene_name
-                        ):
-                            # Check if it's a valid gene name (contains at least one letter)
-                            import re
-
-                            if re.search("[a-zA-Z]", gene_name) and len(gene_name) > 2:
-                                gene_id = query
-                                if gene_id not in gene_dict:
-                                    gene_dict[gene_id] = [
-                                        {
-                                            "name": gene_name,
-                                            "product": description,
-                                            "source": "EggNog-Mapper",
-                                        }
-                                    ]
-                                else:
-                                    gene_dict[gene_id].append(
-                                        {
-                                            "name": gene_name,
-                                            "product": description,
-                                            "source": "EggNog-Mapper",
-                                        }
-                                    )
-
-                except Exception as e:
-                    logger.debug(f"Error parsing line {line_num}: {e}")
+                query = fields[query_idx].strip()
+                if not query:
+                    logger.debug(f"Line {line_num}: Invalid query ID: {query!r}")
                     error_count += 1
+                    continue
+
+                if query in annotations:
+                    continue
+
+                seed_ortholog = _col(fields, seed_ortholog_idx)
+                og_field = _col(fields, og_idx)
+                max_annot_lvl = _col(fields, max_annot_lvl_idx)
+                gene_name = _col(fields, gene_idx)
+                cog_category = _col(fields, cog_idx)
+                description = _col(fields, desc_idx)
+                go_field = _col(fields, go_idx)
+                ec_field = _col(fields, ec_idx)
+
+                if version_lt_2:
+                    ec_number = None
+                elif ec_field:
+                    ec_items = []
+                    for ec_item in ec_field.split(","):
+                        ec_clean = ec_item.strip()
+                        if ec_clean and ec_clean != "-" and ec_clean not in ec_items:
+                            ec_items.append(ec_clean)
+                    ec_number = ",".join(ec_items) if ec_items else None
+                else:
+                    ec_number = None
+
+                go_terms = []
+                if go_field:
+                    for raw_go in go_field.split(","):
+                        match = _GO_ID_RE.search(raw_go)
+                        if match:
+                            go_id = match.group(0).upper()
+                            if go_id not in go_terms:
+                                go_terms.append(go_id)
+
+                nog_id = _extract_nog_id(og_field, max_annot_lvl=max_annot_lvl)
+
+                formatted_cog = None
+                if cog_category:
+                    cog_clean = cog_category.replace(" ", "")
+                    if len(cog_clean) > 1:
+                        formatted_cog = ",".join(list(cog_clean))
+                    elif cog_clean:
+                        formatted_cog = cog_clean
+
+                annotations[query] = {
+                    "seed_ortholog": seed_ortholog,
+                    "eggnog_ogs": og_field,
+                    "nog_id": nog_id,
+                    "gene_name": gene_name,
+                    "cog_category": formatted_cog,
+                    "description": description,
+                    "ec_number": ec_number,
+                    "go_terms": go_terms,
+                }
+                parsed_count += 1
+
+                if gene_dict is not None and gene_name and description:
+                    if (
+                        "_" not in gene_name
+                        and "." not in gene_name
+                        and _VALID_GENE_NAME_RE.search(gene_name)
+                        and len(gene_name) > 2
+                    ):
+                        gene_dict.setdefault(query, []).append(
+                            {
+                                "name": gene_name,
+                                "product": description,
+                                "source": "EggNog-Mapper",
+                            }
+                        )
+
             except Exception as e:
                 logger.debug(f"Error processing line {line_num}: {e}")
                 error_count += 1
@@ -633,14 +607,11 @@ def parse_emapper_annotations(input_file, output_file=None, gene_dict=None):
         f"Processed {line_count} lines, parsed {parsed_count} annotations, encountered {error_count} errors"
     )
 
-    # Write to output file if specified
     if output_file:
         with open(output_file, "w") as out:
-            # Write header
             out.write("#gene_id\tannotation_type\tannotation_value\n")
 
             for query, annot in annotations.items():
-                # Format for funannotate
                 if annot["gene_name"]:
                     out.write(f"{query}\tname\t{annot['gene_name']}\n")
 
@@ -650,17 +621,19 @@ def parse_emapper_annotations(input_file, output_file=None, gene_dict=None):
                 if annot["cog_category"]:
                     out.write(f"{query}\tnote\tCOG:{annot['cog_category']}\n")
 
-                # Write the primary NOG ID if available
                 if annot["nog_id"]:
                     out.write(f"{query}\tnote\tEggNog:{annot['nog_id']}\n")
-                # If no primary NOG ID but we have the original field, use that
                 elif annot["eggnog_ogs"]:
                     out.write(f"{query}\tnote\teggNOG:{annot['eggnog_ogs']}\n")
 
                 if annot["ec_number"]:
                     for ec in annot["ec_number"].split(","):
-                        if ec.strip():
-                            out.write(f"{query}\tEC_number\t{ec.strip()}\n")
+                        ec_clean = ec.strip()
+                        if ec_clean:
+                            out.write(f"{query}\tEC_number\t{ec_clean}\n")
+
+                for go_id in annot["go_terms"]:
+                    out.write(f"{query}\tgo_terms\t{go_id}\n")
 
     return annotations
 
@@ -677,23 +650,8 @@ def emapper_to_json(input_file, output_file):
         bool: True if successful, False otherwise
     """
     annotations = parse_emapper_annotations(input_file)
-    if annotations:
-        # Create a simplified version for JSON output
-        json_output = {}
-        for query, annot in annotations.items():
-            json_output[query] = {
-                "seed_ortholog": annot.get("seed_ortholog"),
-                "eggnog_ogs": annot.get("eggnog_ogs"),
-                "nog_id": annot.get("nog_id"),
-                "gene_name": annot.get("gene_name"),
-                "cog_category": annot.get("cog_category"),
-                "description": annot.get("description"),
-                "ec_number": annot.get("ec_number"),
-            }
-
-        with open(output_file, "w") as f:
-            json.dump(json_output, f, indent=2)
-        return True
+    if annotations is not None:
+        return _write_emapper_json(annotations, output_file)
     return False
 
 
@@ -708,9 +666,9 @@ def emapper_subparser(subparsers):
         "emapper",
         description="Run eggnog-mapper and parse results",
         help="Run eggnog-mapper and parse results",
+        formatter_class=MyHelpFormatter,
     )
 
-    # Input/output options
     input_group = parser.add_argument_group("Input/Output")
     input_group.add_argument(
         "-i",
@@ -733,7 +691,6 @@ def emapper_subparser(subparsers):
         "--emapper_path", default="emapper.py", help="Path to emapper.py executable"
     )
 
-    # EggNOG-mapper options
     emapper_group = parser.add_argument_group("EggNOG-mapper options")
     emapper_group.add_argument(
         "--cpus", type=int, default=1, help="Number of CPU cores to use"
@@ -752,7 +709,10 @@ def emapper_subparser(subparsers):
         "--override", action="store_true", help="Override existing output files"
     )
     emapper_group.add_argument(
-        "--mode", default="diamond", choices=["diamond", "hmmer"], help="Search mode"
+        "--mode",
+        default="diamond",
+        choices=["diamond", "hmmer", "mmseqs", "no_search"],
+        help="Search mode",
     )
     emapper_group.add_argument(
         "--tax_scope", default="auto", help="Taxonomic scope for orthology assignment"
@@ -785,10 +745,13 @@ def emapper_subparser(subparsers):
     emapper_group.add_argument(
         "--no_search",
         action="store_true",
-        help="Skip sequence search, use existing hits file",
+        help="Skip sequence search, use existing hits file (maps to -m no_search)",
     )
     emapper_group.add_argument("--dmnd_db", help="Path to diamond database")
-    emapper_group.add_argument("--seed_orthologs", help="Path to seed orthologs file")
+    emapper_group.add_argument(
+        "--seed_orthologs",
+        help="Path to seed orthologs file (maps to --annotate_hits_table)",
+    )
     emapper_group.add_argument(
         "--report_orthologs",
         action="store_true",
@@ -796,10 +759,12 @@ def emapper_subparser(subparsers):
     )
     emapper_group.add_argument("--go_evidence", help="Filter GO terms by evidence")
     emapper_group.add_argument(
-        "--pfam_realign", action="store_true", help="Realign PFAM domains"
+        "--pfam_realign",
+        choices=["none", "realign", "denovo"],
+        default=None,
+        help="Realign PFAM domains (none, realign, or denovo)",
     )
 
-    # Advanced options
     advanced_group = parser.add_argument_group("Advanced options")
     advanced_group.add_argument(
         "--seed_ortholog_score", type=float, help="Min score for seed orthologs"
@@ -816,20 +781,12 @@ def emapper_subparser(subparsers):
     advanced_group.add_argument("--gapextend", type=int, help="Gap extend penalty")
     advanced_group.add_argument("--evalue", type=float, help="Max E-value")
     advanced_group.add_argument("--pident", type=float, help="Min percent identity")
-    advanced_group.add_argument(
-        "--query_sgcov", type=float, help="Min query segment coverage"
-    )
-    advanced_group.add_argument(
-        "--subject_sgcov", type=float, help="Min subject segment coverage"
-    )
 
-    # Output format options
     format_group = parser.add_argument_group("Output format")
     format_group.add_argument(
         "--json", action="store_true", help="Output annotations in JSON format"
     )
 
-    # Set the function to call
     parser.set_defaults(func=run_emapper_cli)
 
 
@@ -839,29 +796,26 @@ def run_emapper_cli(args):
 
     Args:
         args: argparse arguments
+
+    Returns:
+        int: Exit status code (0 on success, 1 on failure)
     """
-    # Check if at least one input option is provided
     if not args.input and not args.file and not args.parse:
         logger.error("Either --input, --file, or --parse must be specified")
-        return
+        return 1
 
-    # Handle pre-calculated annotations file
     if args.parse:
         if not os.path.isfile(args.parse):
             logger.error(f"Annotations file not found: {args.parse}")
-            return
+            return 1
 
-        # Get output directory
         if args.output:
             output_dir = args.output
         else:
-            # Use the directory of the annotations file
             output_dir = os.path.dirname(args.parse) or os.getcwd()
 
-        # Create output directory if it doesn't exist
         os.makedirs(output_dir, exist_ok=True)
 
-        # Set output prefix based on the annotations file name
         base_name = os.path.basename(args.parse)
         if base_name.endswith(".emapper.annotations"):
             prefix = base_name[: -len(".emapper.annotations")]
@@ -869,69 +823,61 @@ def run_emapper_cli(args):
             prefix = os.path.splitext(base_name)[0]
 
         output_prefix = os.path.join(output_dir, prefix)
-
-        # Set up logging
         log_file = f"{output_prefix}.log"
-        # Use the custom formatter via startLogging
         log = startLogging(logfile=log_file)
 
         log.info(f"Parsing pre-calculated annotations file: {args.parse}")
 
-        # Parse annotations
         funannotate_file = f"{output_prefix}.annotations.txt"
         annotations = parse_emapper_annotations(
             args.parse, output_file=funannotate_file
         )
 
-        if annotations:
-            log.info(f"Parsed {len(annotations)} annotations from {args.parse}")
-            log.info(f"Wrote annotations to {funannotate_file}")
-
-            # Convert to JSON if requested
-            if args.json:
-                json_file = os.path.join(output_dir, f"{prefix}.json")
-                if emapper_to_json(args.parse, json_file):
-                    log.info(f"Wrote JSON annotations to {json_file}")
-                else:
-                    log.error(f"Failed to write JSON annotations to {json_file}")
-        else:
+        if annotations is None:
             log.error(f"Failed to parse annotations from {args.parse}")
+            return 1
 
-        return
+        log.info(f"Parsed {len(annotations)} annotations from {args.parse}")
+        log.info(f"Wrote annotations to {funannotate_file}")
 
-    # Regular eggnog-mapper run with protein FASTA input
-    # Get input file
-    input_file = get_input_file(args, "proteins") if args.input else args.file
+        if args.json:
+            json_file = os.path.join(output_dir, f"{prefix}.json")
+            if _write_emapper_json(annotations, json_file):
+                log.info(f"Wrote JSON annotations to {json_file}")
+            else:
+                log.error(f"Failed to write JSON annotations to {json_file}")
+                return 1
 
-    if not input_file:
+        return 0
+
+    no_search = bool(getattr(args, "no_search", False)) or (
+        getattr(args, "mode", None) == "no_search"
+    )
+    input_file = get_input_file(args, "proteins") if not no_search else None
+
+    if not no_search and not input_file:
         logger.error("No protein FASTA file found")
-        return
+        return 1
 
-    # Get output directory
     if args.output:
         output_dir = args.output
-    elif args.input:  # Only use default output dir if using funannotate2 predict dir
+    elif args.input and not args.file:
         output_dir = get_default_output_dir(args.input)
+    elif args.file:
+        output_dir = os.path.dirname(args.file) or os.getcwd()
+    elif getattr(args, "seed_orthologs", None):
+        output_dir = os.path.dirname(args.seed_orthologs) or os.getcwd()
     else:
-        # If using direct file input without output dir, use current directory
-        output_dir = (
-            os.path.dirname(args.file) if os.path.dirname(args.file) else os.getcwd()
-        )
+        output_dir = os.getcwd()
 
-    # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
 
-    # Use a stable prefix so repeated runs can reuse the same output set.
     output_prefix = os.path.join(output_dir, "emapper")
-
-    # Set up logging
     log_file = f"{output_prefix}.log"
-    # Use the custom formatter via startLogging
     log = startLogging(logfile=log_file)
 
     log.info(f"Setting up eggnog-mapper run with input file: {input_file}")
 
-    # Run eggnog-mapper
     annotations_file = run_emapper(
         input_file=input_file,
         output_prefix=output_prefix,
@@ -962,41 +908,51 @@ def run_emapper_cli(args):
         gapextend=args.gapextend,
         evalue=args.evalue,
         pident=args.pident,
-        query_sgcov=args.query_sgcov,
-        subject_sgcov=args.subject_sgcov,
     )
 
-    if annotations_file:
-        # Parse annotations
-        funannotate_file = f"{output_prefix}.annotations.txt"
-        annotations = parse_emapper_annotations(
-            annotations_file, output_file=funannotate_file
-        )
-
-        if annotations:
-            log.info(f"Parsed {len(annotations)} annotations from {annotations_file}")
-            log.info(f"Wrote annotations to {funannotate_file}")
-
-            # Convert to JSON if requested
-            if args.json:
-                json_file = os.path.join(output_dir, "emapper.json")
-                if emapper_to_json(annotations_file, json_file):
-                    log.info(f"Wrote JSON annotations to {json_file}")
-                else:
-                    log.error(f"Failed to write JSON annotations to {json_file}")
-        else:
-            log.error(f"Failed to parse annotations from {annotations_file}")
-    else:
+    if not annotations_file:
         log.error("Failed to run eggnog-mapper")
+        return 1
+
+    if args.no_annot:
+        log.info(f"Completed --no_annot run: {annotations_file}")
+        return 0
+
+    funannotate_file = f"{output_prefix}.annotations.txt"
+    annotations = parse_emapper_annotations(
+        annotations_file, output_file=funannotate_file
+    )
+
+    if annotations is None:
+        log.error(f"Failed to parse annotations from {annotations_file}")
+        return 1
+
+    log.info(f"Parsed {len(annotations)} annotations from {annotations_file}")
+    log.info(f"Wrote annotations to {funannotate_file}")
+
+    if args.json:
+        json_file = os.path.join(output_dir, "emapper.json")
+        if _write_emapper_json(annotations, json_file):
+            log.info(f"Wrote JSON annotations to {json_file}")
+        else:
+            log.error(f"Failed to write JSON annotations to {json_file}")
+            return 1
+
+    return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run eggnog-mapper and parse results")
     subparsers = parser.add_subparsers(dest="command")
     emapper_subparser(subparsers)
-    args = parser.parse_args()
+    parsed_args = parser.parse_args()
 
-    if args.command == "emapper":
-        run_emapper_cli(args)
+    if parsed_args.command == "emapper":
+        startLogging()
+        try:
+            exit_code = run_emapper_cli(parsed_args)
+        finally:
+            _clear_handlers(logging.getLogger("funannotate2_addons"))
+        raise SystemExit(exit_code)
     else:
         parser.print_help()

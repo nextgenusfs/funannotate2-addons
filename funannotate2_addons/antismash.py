@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 
-import os
-import subprocess
 import argparse
 import json
+import logging
+import os
+import re
+import shutil
+import subprocess
 import uuid
-import gb_io
-from .log import startLogging
-from .utils import (
-    parse_funannotate_predict_dir,
-    get_default_output_dir,
-    get_input_file,
-    log_command,
-)
 
-# Initialize logger at module level
-logger = startLogging()
+import gb_io
+
+from .help_formatter import MyHelpFormatter
+from .log import _clear_handlers, startLogging
+from .utils import get_default_output_dir, get_input_file, log_command
+
+logger = logging.getLogger(__name__)
+
+_EVALUE_RE = re.compile(r"E-value:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+_CORE_BIOSYNTHETIC_RE = re.compile(
+    r"\bbiosynthetic\s*\(\s*rule-based-clusters\s*\)", re.IGNORECASE
+)
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
+_GBK_EXTENSIONS = (".gbk", ".gbff", ".gb")
 
 
 def get_version(antismash_path):
@@ -31,12 +38,11 @@ def get_version(antismash_path):
     try:
         cmd = [antismash_path, "--version"]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        # Parse version from output
         for line in proc.stdout.split("\n"):
             if "antiSMASH" in line and "version" in line:
                 return line.split("version")[1].strip()
         return None
-    except subprocess.SubprocessError as e:
+    except (subprocess.SubprocessError, OSError) as e:
         logger.error(f"Error getting antiSMASH version: {e}")
         return None
 
@@ -65,48 +71,20 @@ def run_antismash(
     """
     Run antiSMASH on a GenBank file.
 
-    Args:
-        input_file (str): Path to input GenBank file (.gbk or .gbff)
-        output_dir (str): Directory for output files
-        antismash_path (str): Path to antismash executable
-        cpu (int): Number of CPU cores to use
-        taxon (str): Taxonomy of the input genome (bacteria, fungi)
-        fullhmmer (bool): Run a whole-genome HMMer analysis using Pfam profiles
-        cassis (bool): Motif based prediction of SM gene cluster regions
-        clusterhmmer (bool): Run a cluster-limited HMMer analysis using Pfam profiles
-        tigrfam (bool): Annotate clusters using TIGRFam profiles
-        asf (bool): Run active site finder analysis
-        cc_mibig (bool): Run a comparison against the MIBiG dataset
-        cb_general (bool): Compare identified clusters against a database of antiSMASH-predicted clusters
-        cb_subclusters (bool): Compare identified clusters against known subclusters
-        cb_knownclusters (bool): Compare identified clusters against known gene clusters from the MIBiG database
-        pfam2go (bool): Run Pfam to Gene Ontology mapping module
-        rre (bool): Run RREFinder precision mode on all RiPP gene clusters
-        smcog_trees (bool): Generate phylogenetic trees of sec. met. cluster orthologous groups
-        tfbs (bool): Run TFBS finder on all gene clusters
-        html_description (str): Description for HTML output (HTML is always enabled)
-
     Returns:
         str: Path to the output GenBank file
     """
-    # Check if input file exists
     if not os.path.isfile(input_file):
         logger.error(f"Input file not found: {input_file}")
         return None
 
-    # Create a unique output directory for antiSMASH (it requires an empty directory)
-    # antiSMASH will fail if the output directory already exists and contains files
-    unique_id = str(uuid.uuid4())[:8]  # Use first 8 characters of UUID
+    unique_id = str(uuid.uuid4())[:8]
     antismash_output_dir = os.path.join(output_dir, f"antismash_{unique_id}")
 
-    # Create the parent output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
-
-    # Create the unique antiSMASH output directory (should be empty)
     os.makedirs(antismash_output_dir, exist_ok=False)
     logger.info(f"Created unique antiSMASH output directory: {antismash_output_dir}")
 
-    # Build command
     cmd = [
         antismash_path,
         input_file,
@@ -116,13 +94,10 @@ def run_antismash(
         str(cpu),
     ]
 
-    # Add optional arguments
     if taxon:
         cmd.extend(["--taxon", taxon])
-    # Always set genefinding to none since we're using GenBank files with existing gene models
     cmd.extend(["--genefinding-tool", "none"])
 
-    # Additional analysis options (all disabled by default to match antiSMASH v8.0.0)
     if fullhmmer:
         cmd.append("--fullhmmer")
     if cassis:
@@ -150,34 +125,29 @@ def run_antismash(
     if tfbs:
         cmd.append("--tfbs")
 
-    # HTML output (enabled by default in antiSMASH v8.0.0, no --html flag needed)
     if html_description:
         cmd.extend(["--html-description", html_description])
 
-    # Run command and log it to the terminal
     log_command(cmd)
     try:
-        # Redirect stdout and stderr to the log file (in parent output dir to keep antiSMASH dir empty)
         log_file = os.path.join(output_dir, "antismash.log")
         with open(log_file, "w") as log_fh:
             logger.info(f"Redirecting antiSMASH output to {log_file}")
             subprocess.run(cmd, check=True, stdout=log_fh, stderr=log_fh)
 
-        # Find the main output GenBank file (not region files)
         gbk_files = []
         for root, _, files in os.walk(antismash_output_dir):
-            for file in files:
-                if (
-                    file.endswith(".gbk") or file.endswith(".gb")
-                ) and ".region" not in file:
-                    gbk_files.append(os.path.join(root, file))
+            for filename in files:
+                lower = filename.lower()
+                if lower.endswith(_GBK_EXTENSIONS) and ".region" not in lower:
+                    gbk_files.append(os.path.join(root, filename))
+        gbk_files.sort()
 
         if gbk_files:
-            # Prefer the main genome file over region files
             main_file = None
             for gbk_file in gbk_files:
-                # Look for the main genome file (usually the input filename or organism name)
-                if ".region" not in gbk_file and "cluster" not in gbk_file.lower():
+                basename = os.path.basename(gbk_file).lower()
+                if ".region" not in basename and "cluster" not in basename:
                     main_file = gbk_file
                     break
 
@@ -189,7 +159,9 @@ def run_antismash(
                 f"antiSMASH output GenBank file not found in {antismash_output_dir}"
             )
             return None
-    except subprocess.SubprocessError as e:
+    except (subprocess.SubprocessError, OSError) as e:
+        if os.path.isdir(antismash_output_dir) and not os.listdir(antismash_output_dir):
+            shutil.rmtree(antismash_output_dir, ignore_errors=True)
         logger.error(f"Error running antiSMASH: {e}")
         return None
 
@@ -206,10 +178,103 @@ def _qualifiers_to_dict(qualifiers):
     """
     qual_dict = {}
     for qual in qualifiers:
-        if qual.key not in qual_dict:
-            qual_dict[qual.key] = []
-        qual_dict[qual.key].append(qual.value)
+        qual_dict.setdefault(qual.key, []).append(qual.value)
     return qual_dict
+
+
+def _location_bounds(loc):
+    """Recursively compute normalized 0-based half-open (start, end) bounds for a gb_io.Location."""
+    if isinstance(loc, (gb_io.Range, gb_io.Between)):
+        return (min(loc.start, loc.end), max(loc.start, loc.end))
+    if isinstance(loc, gb_io.Complement):
+        return _location_bounds(loc.location)
+    if isinstance(loc, (gb_io.Join, gb_io.Order, gb_io.Bond, gb_io.OneOf)):
+        bounds = [
+            b for sub in loc.locations if (b := _location_bounds(sub)) is not None
+        ]
+        if not bounds:
+            return None
+        return (min(b[0] for b in bounds), max(b[1] for b in bounds))
+    if isinstance(loc, gb_io.External):
+        return None
+    # Fallback for unexpected location types exposing start/end
+    start = getattr(loc, "start", None)
+    end = getattr(loc, "end", None)
+    if start is not None and end is not None:
+        return (min(start, end), max(start, end))
+    return None
+
+
+def _shift_location(loc, offset):
+    """Recursively shift a gb_io.Location by subtracting ``offset``."""
+    if isinstance(loc, gb_io.Range):
+        return gb_io.Range(
+            loc.start - offset,
+            loc.end - offset,
+            before=loc.before,
+            after=loc.after,
+        )
+    if isinstance(loc, gb_io.Between):
+        return gb_io.Between(loc.start - offset, loc.end - offset)
+    if isinstance(loc, gb_io.Complement):
+        return gb_io.Complement(_shift_location(loc.location, offset))
+    if isinstance(loc, gb_io.Join):
+        return gb_io.Join([_shift_location(sub, offset) for sub in loc.locations])
+    if isinstance(loc, gb_io.Order):
+        return gb_io.Order([_shift_location(sub, offset) for sub in loc.locations])
+    if isinstance(loc, gb_io.Bond):
+        return gb_io.Bond([_shift_location(sub, offset) for sub in loc.locations])
+    if isinstance(loc, gb_io.OneOf):
+        return gb_io.OneOf([_shift_location(sub, offset) for sub in loc.locations])
+    if isinstance(loc, gb_io.External):
+        return gb_io.External(loc.accession, loc.location)
+    return loc
+
+
+def _extract_evalue(text):
+    match = _EVALUE_RE.search(text)
+    return match.group(1) if match else "unknown"
+
+
+def _store_domain_info(domains_found, domain_name, source, evalue="unknown"):
+    """Record domain info without clobbering a known E-value with 'unknown'."""
+    if not domain_name:
+        return
+    existing = domains_found.get(domain_name)
+    if existing is None:
+        entry = {"source": source}
+        if evalue != "unknown":
+            entry["evalue"] = evalue
+        domains_found[domain_name] = entry
+        return
+    if evalue != "unknown":
+        existing["evalue"] = evalue
+        existing["source"] = source
+
+
+def _write_antismash_json(
+    backbone_domains, backbone_subtype, backbone_enzymes, cluster_genes, output_file
+):
+    data = {
+        "clusters": {},
+        "backbone_domains": backbone_domains,
+        "backbone_enzymes": backbone_enzymes,
+    }
+
+    for cluster_id, genes in cluster_genes.items():
+        data["clusters"][cluster_id] = {
+            "type": backbone_subtype.get(cluster_id, ["unknown"]),
+            "genes": genes,
+            "backbone_enzymes": backbone_enzymes.get(cluster_id, []),
+        }
+
+    try:
+        with open(output_file, "w") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except Exception as e:
+        logger.error(f"Error writing antiSMASH JSON file: {e}")
+        return False
 
 
 def parse_antismash_gbk(
@@ -227,243 +292,189 @@ def parse_antismash_gbk(
     Returns:
         tuple: (backbone_domains, backbone_subtype, backbone_enzymes, cluster_genes)
     """
-    # Check if input file exists
     if not os.path.isfile(input_file):
         logger.error(f"Input file not found: {input_file}")
         return None, None, None, None
 
-    # Create output directory if specified and it doesn't exist
     if output_dir and not os.path.isdir(output_dir):
         os.makedirs(output_dir, exist_ok=True)
 
-    # Parse GenBank file
-    backbone_domains = {}  # protID -> domains
-    backbone_subtype = {}  # clusterID -> subtype
-    backbone_enzymes = {}  # clusterID -> backbone enzymes
-    cluster_genes = {}  # clusterID -> list of genes
+    backbone_domains = {}
+    backbone_subtype = {}
+    backbone_enzymes = {}
+    cluster_genes = {}
+    seen_domain_annots = {}
 
     try:
-        # Parse GenBank file using gb_io instead of BioPython
-        with open(input_file, "rb") as f:
-            records = list(gb_io.load(f))
         counter = 1
-        for record in records:
-            # Get regions as the primary cluster units (matches HTML interface)
-            # antiSMASH v8.0.0 organizes clusters into regions
-            clusters = [f for f in record.features if f.kind == "region"]
-
-            for cluster in clusters:
-                # Get cluster information
-                # Convert qualifiers to dictionary format
-                cluster_quals = _qualifiers_to_dict(cluster.qualifiers)
-
-                # Extract region ID (now focusing on regions as primary clusters)
-                if "region_number" not in cluster_quals:
-                    continue
-
-                # Create globally unique cluster ID across all records
-                cluster_id = f"cluster_{counter}"
-
-                # Get cluster type
-                if "product" in cluster_quals:
-                    cluster_type = cluster_quals["product"][0]
-                    if cluster_id in backbone_subtype:
-                        backbone_subtype[cluster_id].append(cluster_type)
-                    else:
-                        backbone_subtype[cluster_id] = [cluster_type]
-
-                # Get cluster location
-                # cluster_location = f"{record.id}:{cluster.location.start}:{cluster.location.end}"
-
-                # Get genes in cluster
-                cluster_genes[cluster_id] = []
-
-                # Find CDS features within cluster boundaries
+        with open(input_file, "rb") as f:
+            for record in gb_io.iter(f):
+                regions = []
+                cds_features = []
                 for feature in record.features:
-                    if feature.kind == "CDS":
-                        if (
-                            feature.location.start >= cluster.location.start
-                            and feature.location.end <= cluster.location.end
-                        ):
-                            # Get gene ID
-                            # Convert feature qualifiers to dictionary format
-                            feature_quals = _qualifiers_to_dict(feature.qualifiers)
+                    if feature.kind == "region":
+                        regions.append(feature)
+                    elif feature.kind == "CDS":
+                        bounds = _location_bounds(feature.location)
+                        if bounds is not None:
+                            cds_features.append((bounds[0], bounds[1], feature))
 
-                            gene_id = None
-                            if "locus_tag" in feature_quals:
-                                gene_id = feature_quals["locus_tag"][0]
-                            elif "protein_id" in feature_quals:
-                                gene_id = feature_quals["protein_id"][0]
-                            elif "gene" in feature_quals:
-                                gene_id = feature_quals["gene"][0]
+                for cluster in regions:
+                    cluster_quals = _qualifiers_to_dict(cluster.qualifiers)
+                    if "region_number" not in cluster_quals:
+                        continue
 
-                            if gene_id:
-                                cluster_genes[cluster_id].append(gene_id)
+                    cluster_bounds = _location_bounds(cluster.location)
+                    if cluster_bounds is None:
+                        continue
+                    cluster_start, cluster_end = cluster_bounds
 
-                                # Extract comprehensive annotation information
-                                annotations = []
-                                domains_found = {}  # Track domains to consolidate info
+                    cluster_id = f"cluster_{counter}"
 
-                                # Extract SMCOGs
-                                if "gene_functions" in feature_quals:
-                                    for gene_func in feature_quals["gene_functions"]:
-                                        # Clean up multi-line qualifiers by removing newlines and extra whitespace
-                                        gene_func_clean = " ".join(gene_func.split())
+                    if "product" in cluster_quals:
+                        products = []
+                        for raw_prod in cluster_quals["product"]:
+                            prod = (raw_prod or "").strip()
+                            if prod and prod not in products:
+                                products.append(prod)
+                        if products:
+                            backbone_subtype[cluster_id] = products
 
-                                        if (
-                                            "smcogs" in gene_func_clean.lower()
-                                            and "SMCOG" in gene_func_clean
-                                        ):
-                                            # Extract SMCOG ID and description
-                                            smcog_match = gene_func_clean.split(
-                                                "SMCOG"
-                                            )[1]
-                                            if ":" in smcog_match:
-                                                smcog_id = (
-                                                    "SMCOG" + smcog_match.split(":")[0]
-                                                )
-                                                smcog_desc = smcog_match.split(":", 1)[
-                                                    1
-                                                ].strip()
-                                                annotations.append(
-                                                    f"note\t{smcog_id}: {smcog_desc}"
-                                                )
+                    cluster_genes[cluster_id] = []
+                    seen_cluster_genes = set()
 
-                                        # Extract biosynthetic domain names for consolidation
-                                        elif "biosynthetic" in gene_func_clean.lower():
-                                            if "rule-based-clusters" in gene_func_clean:
-                                                # Extract domain name
-                                                parts = gene_func_clean.split(")")
-                                                if len(parts) >= 2:
-                                                    domain_name = (
-                                                        parts[1].split(":")[-1].strip()
-                                                    )
-                                                    domains_found[domain_name] = {
-                                                        "source": "biosynthetic"
-                                                    }
+                    for cds_start, cds_end, feature in cds_features:
+                        if not (cds_start >= cluster_start and cds_end <= cluster_end):
+                            continue
 
-                                # Get detailed domain info from sec_met_domain and consolidate
-                                if "sec_met_domain" in feature_quals:
-                                    for domain in feature_quals["sec_met_domain"]:
-                                        domain_clean = " ".join(domain.split())
-                                        if "(" in domain_clean:
-                                            domain_name = domain_clean.split("(")[
-                                                0
-                                            ].strip()
-                                            domain_info = domain_clean.split("(")[
-                                                1
-                                            ].split(")")[0]
-                                            # Extract E-value for summary
-                                            evalue = "unknown"
-                                            if "E-value:" in domain_info:
-                                                evalue = (
-                                                    domain_info.split("E-value:")[1]
-                                                    .split(",")[0]
-                                                    .strip()
-                                                )
+                        feature_quals = _qualifiers_to_dict(feature.qualifiers)
 
-                                            # Store or update domain info
-                                            domains_found[domain_name] = {
-                                                "source": "sec_met",
-                                                "evalue": evalue,
-                                            }
+                        gene_id = None
+                        if "locus_tag" in feature_quals:
+                            gene_id = feature_quals["locus_tag"][0]
+                        elif "protein_id" in feature_quals:
+                            gene_id = feature_quals["protein_id"][0]
+                        elif "gene" in feature_quals:
+                            gene_id = feature_quals["gene"][0]
 
-                                # Get NRPS/PKS domain information
-                                if "NRPS_PKS" in feature_quals:
-                                    for nrps_pks in feature_quals["NRPS_PKS"]:
-                                        nrps_pks_clean = " ".join(nrps_pks.split())
-                                        if "Domain:" in nrps_pks_clean:
-                                            # Extract domain name: "Domain: PKS_KR (26-118). E-value: 7.5e-08..."
-                                            domain_part = nrps_pks_clean.split(
-                                                "Domain:"
-                                            )[1].strip()
-                                            domain_name = domain_part.split("(")[
-                                                0
-                                            ].strip()
-                                            # Extract E-value
-                                            evalue = "unknown"
-                                            if "E-value:" in nrps_pks_clean:
-                                                evalue = (
-                                                    nrps_pks_clean.split("E-value:")[1]
-                                                    .split(".")[0]
-                                                    .strip()
-                                                )
+                        if not gene_id:
+                            continue
 
-                                            domains_found[domain_name] = {
-                                                "source": "NRPS_PKS",
-                                                "evalue": evalue,
-                                            }
+                        if gene_id not in seen_cluster_genes:
+                            seen_cluster_genes.add(gene_id)
+                            cluster_genes[cluster_id].append(gene_id)
 
-                                # Create consolidated domain annotations
-                                for domain_name, info in domains_found.items():
-                                    if "evalue" in info and info["evalue"] != "unknown":
-                                        annotations.append(
-                                            f"note\tantiSMASH domain: {domain_name} (E-value: {info['evalue']})"
-                                        )
-                                    else:
-                                        annotations.append(
-                                            f"note\tantiSMASH domain: {domain_name}"
-                                        )
+                        annotations = []
+                        domains_found = {}
+                        is_backbone_enzyme = False
 
-                                # Store all annotations for this gene
-                                if annotations:
-                                    if gene_id not in backbone_domains:
-                                        backbone_domains[gene_id] = []
-                                    backbone_domains[gene_id].extend(annotations)
+                        for gene_func in feature_quals.get("gene_functions", []):
+                            if not gene_func:
+                                continue
+                            gene_func_clean = " ".join(gene_func.split())
+                            gene_func_lower = gene_func_clean.lower()
 
-                                # Check if this is a backbone enzyme (biosynthetic gene)
-                                if "gene_functions" in feature_quals:
-                                    for gene_func in feature_quals["gene_functions"]:
-                                        # Clean up multi-line qualifiers
-                                        gene_func_clean = " ".join(gene_func.split())
-                                        if (
-                                            "biosynthetic" in gene_func_clean.lower()
-                                            and "rule-based-clusters" in gene_func_clean
-                                        ):
-                                            if cluster_id not in backbone_enzymes:
-                                                backbone_enzymes[cluster_id] = []
-                                            if (
-                                                gene_id
-                                                not in backbone_enzymes[cluster_id]
-                                            ):
-                                                backbone_enzymes[cluster_id].append(
-                                                    gene_id
-                                                )
-                counter += 1
+                            if "smcogs" in gene_func_lower and "SMCOG" in gene_func_clean:
+                                smcog_match = gene_func_clean.split("SMCOG", 1)[1]
+                                if ":" in smcog_match:
+                                    smcog_id = "SMCOG" + smcog_match.split(":", 1)[0]
+                                    smcog_desc = smcog_match.split(":", 1)[1].strip()
+                                    annotations.append(
+                                        f"note\t{smcog_id}: {smcog_desc}"
+                                    )
 
-        # Write annotations file if specified
+                            elif "biosynthetic" in gene_func_lower and (
+                                "rule-based-clusters" in gene_func_lower
+                            ):
+                                if _CORE_BIOSYNTHETIC_RE.search(gene_func_clean):
+                                    is_backbone_enzyme = True
+                                parts = gene_func_clean.split(")")
+                                if len(parts) >= 2:
+                                    domain_name = parts[1].split(":")[-1].strip()
+                                    _store_domain_info(
+                                        domains_found, domain_name, "biosynthetic"
+                                    )
+
+                        for domain in feature_quals.get("sec_met_domain", []):
+                            if not domain:
+                                continue
+                            domain_clean = " ".join(domain.split())
+                            if "(" in domain_clean:
+                                domain_name = domain_clean.split("(", 1)[0].strip()
+                                domain_info = domain_clean.split("(", 1)[1].split(
+                                    ")", 1
+                                )[0]
+                                evalue = _extract_evalue(domain_info)
+                                _store_domain_info(
+                                    domains_found, domain_name, "sec_met", evalue
+                                )
+
+                        for nrps_pks in feature_quals.get("NRPS_PKS", []):
+                            if not nrps_pks:
+                                continue
+                            nrps_pks_clean = " ".join(nrps_pks.split())
+                            if "Domain:" in nrps_pks_clean:
+                                domain_part = nrps_pks_clean.split("Domain:", 1)[
+                                    1
+                                ].strip()
+                                domain_name = domain_part.split("(", 1)[0].strip()
+                                evalue = _extract_evalue(nrps_pks_clean)
+                                _store_domain_info(
+                                    domains_found, domain_name, "NRPS_PKS", evalue
+                                )
+
+                        for domain_name, info in domains_found.items():
+                            if "evalue" in info and info["evalue"] != "unknown":
+                                annotations.append(
+                                    f"note\tantiSMASH domain: {domain_name} (E-value: {info['evalue']})"
+                                )
+                            else:
+                                annotations.append(
+                                    f"note\tantiSMASH domain: {domain_name}"
+                                )
+
+                        if annotations:
+                            gene_annots = backbone_domains.setdefault(gene_id, [])
+                            seen_set = seen_domain_annots.setdefault(gene_id, set())
+                            for annot in annotations:
+                                if annot not in seen_set:
+                                    seen_set.add(annot)
+                                    gene_annots.append(annot)
+
+                        if is_backbone_enzyme:
+                            enzymes = backbone_enzymes.setdefault(cluster_id, [])
+                            if gene_id not in enzymes:
+                                enzymes.append(gene_id)
+
+                    counter += 1
+
         if annotations_file:
             with open(annotations_file, "w") as f:
-                # Write header
                 f.write("#gene_id\tannotation_type\tannotation_value\n")
 
-                # Write cluster membership annotations
                 for cluster_id, genes in cluster_genes.items():
+                    cluster_type = backbone_subtype.get(cluster_id, ["unknown"])
+                    type_str = ",".join(cluster_type)
                     for gene_id in genes:
-                        cluster_type = backbone_subtype.get(cluster_id, ["unknown"])
                         f.write(
-                            f"{gene_id}\tnote\tantiSMASH: {cluster_id} [{','.join(cluster_type)}]\n"
+                            f"{gene_id}\tnote\tantiSMASH: {cluster_id} [{type_str}]\n"
                         )
 
-                # Write detailed annotations (SMCOGs, domains, etc.)
                 for gene_id, annotations in backbone_domains.items():
-                    if isinstance(annotations, list):
-                        for annotation in annotations:
-                            if "\t" in annotation:
-                                ann_type, ann_value = annotation.split("\t", 1)
-                                f.write(f"{gene_id}\t{ann_type}\t{ann_value}\n")
-                    else:
-                        # Handle old format (string) - shouldn't happen with new code
-                        f.write(f"{gene_id}\tsec_met_domain\t{annotations}\n")
+                    for annotation in annotations:
+                        if "\t" in annotation:
+                            ann_type, ann_value = annotation.split("\t", 1)
+                            f.write(f"{gene_id}\t{ann_type}\t{ann_value}\n")
+                        else:
+                            f.write(f"{gene_id}\tsec_met_domain\t{annotation}\n")
 
-        # Write clusters file if specified
         if clusters_file:
             with open(clusters_file, "w") as f:
                 for cluster_id, genes in cluster_genes.items():
-                    cluster_type = backbone_subtype.get(cluster_id, "unknown")
+                    cluster_types = backbone_subtype.get(cluster_id, ["unknown"])
                     backbone = ", ".join(backbone_enzymes.get(cluster_id, []))
                     f.write(f"#Cluster: {cluster_id}\n")
-                    f.write(f"#Type: {cluster_type}\n")
+                    f.write(f"#Type: {', '.join(cluster_types)}\n")
                     f.write(f"#Backbone enzymes: {backbone}\n")
                     f.write(f"#Genes: {', '.join(genes)}\n\n")
 
@@ -485,53 +496,72 @@ def extract_clusters(input_file, output_dir):
     Returns:
         list: Paths to extracted cluster files
     """
-    # Check if input file exists
     if not os.path.isfile(input_file):
         logger.error(f"Input file not found: {input_file}")
         return []
 
-    # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
-
-    # Parse GenBank file
     cluster_files = []
 
     try:
-        # Parse GenBank file using gb_io instead of BioPython
         with open(input_file, "rb") as f:
-            records = list(gb_io.load(f))
+            for record_idx, record in enumerate(gb_io.iter(f)):
+                seq_len = len(record.sequence)
+                regions = [feat for feat in record.features if feat.kind == "region"]
 
-        for record_idx, record in enumerate(records):
-            # Get regions as the primary cluster units (matches HTML interface)
-            # antiSMASH v8.0.0 organizes clusters into regions
-            clusters = [f for f in record.features if f.kind == "region"]
+                for cluster in regions:
+                    cluster_quals = _qualifiers_to_dict(cluster.qualifiers)
+                    if "region_number" not in cluster_quals:
+                        continue
 
-            for cluster in clusters:
-                # Get cluster information
-                # Convert qualifiers to dictionary format
-                cluster_quals = _qualifiers_to_dict(cluster.qualifiers)
+                    bounds = _location_bounds(cluster.location)
+                    if bounds is None:
+                        continue
+                    start = max(0, bounds[0])
+                    end = min(seq_len, bounds[1])
+                    if start >= end:
+                        continue
 
-                # Extract region ID (now focusing on regions as primary clusters)
-                if "region_number" not in cluster_quals:
-                    continue
+                    region_num = cluster_quals["region_number"][0]
+                    cluster_id = f"chr{record_idx + 1}_region_{region_num}"
+                    if "product" in cluster_quals and cluster_quals["product"]:
+                        products = [
+                            p.strip() for p in cluster_quals["product"] if p and p.strip()
+                        ]
+                        if products:
+                            cluster_id = f"{cluster_id}_{'_'.join(products)}"
 
-                # Create globally unique cluster ID across all records
-                region_num = cluster_quals["region_number"][0]
-                cluster_id = f"chr{record_idx + 1}_region_{region_num}"
+                    safe_id = _SAFE_FILENAME_RE.sub("_", cluster_id)
+                    subseq = record.sequence[start:end]
+                    shifted_features = []
+                    for feat in record.features:
+                        feat_bounds = _location_bounds(feat.location)
+                        if feat_bounds is None:
+                            continue
+                        if feat_bounds[0] >= start and feat_bounds[1] <= end:
+                            shifted_features.append(
+                                gb_io.Feature(
+                                    feat.kind,
+                                    _shift_location(feat.location, start),
+                                    [q.copy() for q in feat.qualifiers],
+                                )
+                            )
 
-                # Get cluster type
-                if "product" in cluster_quals:
-                    cluster_type = cluster_quals["product"][0]
-                    cluster_id = f"{cluster_id}_{cluster_type.replace(' ', '_')}"
+                    cluster_record = gb_io.Record(
+                        subseq,
+                        name=safe_id,
+                        length=len(subseq),
+                        molecule_type=record.molecule_type,
+                        division=record.division,
+                        definition=record.definition,
+                        source=record.source,
+                        features=shifted_features,
+                    )
 
-                # Create a new record for the cluster
-                cluster_record = record[cluster.location.start : cluster.location.end]
-
-                # Write cluster to file
-                cluster_file = os.path.join(output_dir, f"{cluster_id}.gbk")
-                with open(cluster_file, "wb") as f:
-                    gb_io.write(cluster_record, f)
-                cluster_files.append(cluster_file)
+                    cluster_file = os.path.join(output_dir, f"{safe_id}.gbk")
+                    with open(cluster_file, "wb") as out_fh:
+                        gb_io.dump(cluster_record, out_fh)
+                    cluster_files.append(cluster_file)
 
         return cluster_files
 
@@ -558,28 +588,9 @@ def antismash_to_json(input_file, output_file):
     if backbone_domains is None:
         return False
 
-    # Create JSON structure
-    data = {
-        "clusters": {},
-        "backbone_domains": backbone_domains,
-        "backbone_enzymes": backbone_enzymes,
-    }
-
-    for cluster_id, genes in cluster_genes.items():
-        data["clusters"][cluster_id] = {
-            "type": backbone_subtype.get(cluster_id, "unknown"),
-            "genes": genes,
-            "backbone_enzymes": backbone_enzymes.get(cluster_id, []),
-        }
-
-    # Write to JSON file
-    try:
-        with open(output_file, "w") as f:
-            json.dump(data, f, indent=2)
-        return True
-    except Exception as e:
-        logger.error(f"Error writing antiSMASH JSON file: {e}")
-        return False
+    return _write_antismash_json(
+        backbone_domains, backbone_subtype, backbone_enzymes, cluster_genes, output_file
+    )
 
 
 def antismash_subparser(subparsers):
@@ -593,9 +604,9 @@ def antismash_subparser(subparsers):
         "antismash",
         description="Run antiSMASH and parse results",
         help="Run antiSMASH and parse results",
+        formatter_class=MyHelpFormatter,
     )
 
-    # Input/output options
     input_group = parser.add_argument_group("Input/Output")
     input_group.add_argument(
         "-i",
@@ -618,7 +629,6 @@ def antismash_subparser(subparsers):
         "--antismash_path", default="antismash", help="Path to antismash executable"
     )
 
-    # antiSMASH options
     antismash_group = parser.add_argument_group("antiSMASH options")
     antismash_group.add_argument(
         "--cpus", type=int, default=1, help="Number of CPU cores to use"
@@ -630,7 +640,6 @@ def antismash_subparser(subparsers):
         help="Taxonomy of the input genome (default: fungi)",
     )
 
-    # Additional analysis options (disabled by default to match antiSMASH v8.0.0)
     additional_group = parser.add_argument_group("Additional analysis")
     additional_group.add_argument(
         "--fullhmmer",
@@ -699,7 +708,6 @@ def antismash_subparser(subparsers):
         help="Run TFBS finder on all gene clusters",
     )
 
-    # HTML output options (HTML is always enabled in antiSMASH v8.0.0)
     html_group = parser.add_argument_group("HTML output")
     html_group.add_argument(
         "--html-description",
@@ -707,7 +715,6 @@ def antismash_subparser(subparsers):
         help="Description for HTML output (HTML is always enabled)",
     )
 
-    # Output format options
     format_group = parser.add_argument_group("Output format")
     format_group.add_argument(
         "--json", action="store_true", help="Output cluster information in JSON format"
@@ -718,8 +725,53 @@ def antismash_subparser(subparsers):
         help="Extract individual cluster GenBank files",
     )
 
-    # Set the function to call
     parser.set_defaults(func=run_antismash_cli)
+
+
+def _process_antismash_gbk(gbk_file, output_dir, args):
+    annotations_file = os.path.join(output_dir, "antismash.annotations.txt")
+    clusters_file = os.path.join(output_dir, "antismash.clusters.txt")
+
+    backbone_domains, backbone_subtype, backbone_enzymes, cluster_genes = (
+        parse_antismash_gbk(
+            input_file=gbk_file,
+            output_dir=output_dir,
+            annotations_file=annotations_file,
+            clusters_file=clusters_file,
+        )
+    )
+
+    if backbone_domains is None:
+        logger.error(f"Failed to parse clusters from {gbk_file}")
+        return 1
+
+    logger.info(f"Parsed {len(cluster_genes)} clusters from {gbk_file}")
+    logger.info(f"Wrote annotations to {annotations_file}")
+    logger.info(f"Wrote cluster information to {clusters_file}")
+
+    if args.extract_clusters:
+        clusters_dir = os.path.join(output_dir, "clusters")
+        cluster_files = extract_clusters(gbk_file, clusters_dir)
+        if cluster_files:
+            logger.info(
+                f"Extracted {len(cluster_files)} cluster files to {clusters_dir}"
+            )
+
+    if args.json:
+        json_file = os.path.join(output_dir, "antismash.json")
+        if _write_antismash_json(
+            backbone_domains,
+            backbone_subtype,
+            backbone_enzymes,
+            cluster_genes,
+            json_file,
+        ):
+            logger.info(f"Wrote JSON cluster information to {json_file}")
+        else:
+            logger.error(f"Failed to write JSON cluster information to {json_file}")
+            return 1
+
+    return 0
 
 
 def run_antismash_cli(args):
@@ -728,107 +780,56 @@ def run_antismash_cli(args):
 
     Args:
         args: argparse arguments
+
+    Returns:
+        int: Exit status code (0 on success, 1 on failure)
     """
-    # Handle parse-only mode
     if args.parse:
         if not os.path.isfile(args.parse):
             logger.error(f"Parse file not found: {args.parse}")
-            return
+            return 1
 
-        # Get output directory
         if args.output:
             output_dir = args.output
         else:
-            # Use the directory of the parse file
             output_dir = os.path.dirname(args.parse) or os.getcwd()
 
-        # Create output directory if it doesn't exist
         os.makedirs(output_dir, exist_ok=True)
-
         logger.info(f"Parsing pre-computed antiSMASH results: {args.parse}")
+        return _process_antismash_gbk(args.parse, output_dir, args)
 
-        # Parse antiSMASH results
-        annotations_file = os.path.join(output_dir, "antismash.annotations.txt")
-        clusters_file = os.path.join(output_dir, "antismash.clusters.txt")
-
-        result = parse_antismash_gbk(
-            input_file=args.parse,
-            output_dir=output_dir,
-            annotations_file=annotations_file,
-            clusters_file=clusters_file,
-        )
-        backbone_domains, _, _, cluster_genes = result
-
-        if backbone_domains is not None:
-            logger.info(f"Parsed {len(cluster_genes)} clusters from {args.parse}")
-            logger.info(f"Wrote annotations to {annotations_file}")
-            logger.info(f"Wrote cluster information to {clusters_file}")
-
-            # Extract individual cluster files if requested
-            if args.extract_clusters:
-                clusters_dir = os.path.join(output_dir, "clusters")
-                cluster_files = extract_clusters(args.parse, clusters_dir)
-                if cluster_files:
-                    logger.info(
-                        f"Extracted {len(cluster_files)} cluster files to {clusters_dir}"
-                    )
-
-            # Convert to JSON if requested
-            if args.json:
-                json_file = os.path.join(output_dir, "antismash.json")
-                if antismash_to_json(args.parse, json_file):
-                    logger.info(f"Wrote JSON cluster information to {json_file}")
-                else:
-                    logger.error(
-                        f"Failed to write JSON cluster information to {json_file}"
-                    )
-        else:
-            logger.error(f"Failed to parse clusters from {args.parse}")
-
-        return
-
-    # Check if at least one input option is provided
     if not args.input and not args.file:
         logger.error("Either --input, --file, or --parse must be specified")
-        return
+        return 1
 
-    # Get input file
-    input_file = get_input_file(args, "genbank") if args.input else args.file
+    input_file = get_input_file(args, "genbank")
 
     if not input_file:
         logger.error("No GenBank file found")
-        return
+        return 1
 
-    # Log which GenBank file is being used for transparency
-    if args.input:
+    if args.file:
+        logger.info(f"Using GenBank file: {input_file}")
+    else:
         logger.info(
             f"Using GenBank file from funannotate2 predict directory: {input_file}"
         )
-    else:
-        logger.info(f"Using GenBank file: {input_file}")
 
-    # Get output directory
     if args.output:
         output_dir = args.output
-    elif args.input:  # Only use default output dir if using funannotate2 predict dir
+    elif args.input and not args.file:
         output_dir = get_default_output_dir(args.input)
     else:
-        # If using direct file input without output dir, use current directory
-        output_dir = (
-            os.path.dirname(args.file) if os.path.dirname(args.file) else os.getcwd()
-        )
+        output_dir = os.path.dirname(args.file) or os.getcwd()
 
-    # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
 
-    # Validate that the input file is a GenBank file
-    if not input_file.endswith((".gbk", ".gbff", ".gb")):
+    if not input_file.lower().endswith(_GBK_EXTENSIONS):
         logger.error(
             f"Input file must be a GenBank file (.gbk, .gbff, or .gb): {input_file}"
         )
-        return
+        return 1
 
-    # Run antiSMASH
     gbk_file = run_antismash(
         input_file=input_file,
         output_dir=output_dir,
@@ -851,55 +852,25 @@ def run_antismash_cli(args):
         html_description=args.html_description,
     )
 
-    if gbk_file:
-        # Parse antiSMASH results
-        annotations_file = os.path.join(output_dir, "antismash.annotations.txt")
-        clusters_file = os.path.join(output_dir, "antismash.clusters.txt")
-
-        result = parse_antismash_gbk(
-            input_file=gbk_file,
-            output_dir=output_dir,
-            annotations_file=annotations_file,
-            clusters_file=clusters_file,
-        )
-        backbone_domains, _, _, cluster_genes = result
-
-        if backbone_domains is not None:
-            logger.info(f"Parsed {len(cluster_genes)} clusters from {gbk_file}")
-            logger.info(f"Wrote annotations to {annotations_file}")
-            logger.info(f"Wrote cluster information to {clusters_file}")
-
-            # Extract individual cluster files if requested
-            if args.extract_clusters:
-                clusters_dir = os.path.join(output_dir, "clusters")
-                cluster_files = extract_clusters(gbk_file, clusters_dir)
-                if cluster_files:
-                    logger.info(
-                        f"Extracted {len(cluster_files)} cluster files to {clusters_dir}"
-                    )
-
-            # Convert to JSON if requested
-            if args.json:
-                json_file = os.path.join(output_dir, "antismash.json")
-                if antismash_to_json(gbk_file, json_file):
-                    logger.info(f"Wrote JSON cluster information to {json_file}")
-                else:
-                    logger.error(
-                        f"Failed to write JSON cluster information to {json_file}"
-                    )
-        else:
-            logger.error(f"Failed to parse clusters from {gbk_file}")
-    else:
+    if not gbk_file:
         logger.error("Failed to run antiSMASH")
+        return 1
+
+    return _process_antismash_gbk(gbk_file, output_dir, args)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run antiSMASH and parse results")
     subparsers = parser.add_subparsers(dest="command")
     antismash_subparser(subparsers)
-    args = parser.parse_args()
+    parsed_args = parser.parse_args()
 
-    if args.command == "antismash":
-        run_antismash_cli(args)
+    if parsed_args.command == "antismash":
+        startLogging()
+        try:
+            exit_code = run_antismash_cli(parsed_args)
+        finally:
+            _clear_handlers(logging.getLogger("funannotate2_addons"))
+        raise SystemExit(exit_code)
     else:
         parser.print_help()

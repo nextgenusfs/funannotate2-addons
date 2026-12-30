@@ -36,3 +36,9 @@ MANIFEST
 !tests/data/*.gff3
 !tests/data/*.gb
 local-tests/*
+
+# Environments and test artifacts
+.venv/
+.pytest_cache/
+.coverage
+coverage.xml

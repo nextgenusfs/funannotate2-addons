@@ -1,21 +1,30 @@
 #!/usr/bin/env python3
 
-import os
-import subprocess
 import argparse
 import json
+import logging
+import os
 import re
+import shutil
+import subprocess
 import uuid
-from .log import startLogging
-from .utils import (
-    parse_funannotate_predict_dir,
-    get_default_output_dir,
-    get_input_file,
-    log_command,
+
+from .help_formatter import MyHelpFormatter
+from .log import _clear_handlers, startLogging
+from .utils import get_default_output_dir, get_input_file, log_command
+
+logger = logging.getLogger(__name__)
+
+_CS_TABULAR_RE = re.compile(r"CS pos:\s*(\d+-\d+)(?:\.\s*Pr:\s*([0-9.]+))?")
+_CS_JSON_RE = re.compile(
+    r"Cleavage site between pos\.\s*(\d+)\s+and\s+(\d+)(?:\.\s*Probability\s*([0-9.]+))?"
 )
 
-# Initialize logger at module level
-logger = startLogging()
+
+def _normalize_protein_id(raw_id):
+    """Extract the first whitespace-delimited token from a FASTA/SignalP ID."""
+    tokens = str(raw_id).strip().split()
+    return tokens[0] if tokens else ""
 
 
 def _signalp_annotation_value(prediction):
@@ -55,9 +64,27 @@ def _normalize_signalp_prediction(prediction):
     return str(prediction).strip().upper()
 
 
+def _header_col_to_pred(col_name):
+    """Map a SignalP tabular probability column header to a normalized label."""
+    lower = col_name.strip().lower()
+    if lower == "other":
+        return "OTHER"
+    if "tatlipo" in lower or "tat/spii" in lower:
+        return "TATLIPO"
+    if "pilin" in lower or "sec/spiii" in lower:
+        return "PILIN"
+    if "lipo" in lower or "sec/spii" in lower:
+        return "LIPO"
+    if "tat" in lower:
+        return "TAT"
+    if lower == "sp" or lower.startswith("sp(") or "sec/spi" in lower:
+        return "SP"
+    return None
+
+
 def _parse_signalp6_sequence_json_entry(entry):
     """Parse a real SignalP 6 JSON SEQUENCES entry."""
-    protein_id = entry["Name"]
+    protein_id = _normalize_protein_id(entry["Name"])
     prediction = _normalize_signalp_prediction(entry["Prediction"])
     protein_types = entry.get("Protein_types", [])
     likelihoods = entry.get("Likelihood", [])
@@ -82,16 +109,23 @@ def _parse_signalp6_sequence_json_entry(entry):
 
     cleavage_info = str(entry.get("CS_pos", "")).strip()
     if cleavage_info:
-        match = re.search(
-            r"Cleavage site between pos\.\s*(\d+)\s+and\s+(\d+)(?:\.\s*Probability\s*([0-9.]+))?",
-            cleavage_info,
-        )
+        match = _CS_JSON_RE.search(cleavage_info)
         if match:
             parsed["cleavage_site"] = f"{match.group(1)}-{match.group(2)}"
             if match.group(3):
                 parsed["cleavage_prob"] = float(match.group(3))
 
     return protein_id, parsed
+
+
+def _write_json(data, output_file):
+    try:
+        with open(output_file, "w") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except OSError as e:
+        logger.error(f"Error writing JSON file {output_file}: {e}")
+        return False
 
 
 def get_version(signalp_path):
@@ -107,12 +141,11 @@ def get_version(signalp_path):
     try:
         cmd = [signalp_path, "--version"]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        # Parse version from output
         for line in proc.stdout.split("\n"):
             if "SignalP" in line and "version" in line:
                 return line.split("version")[1].strip()
         return None
-    except subprocess.SubprocessError as e:
+    except (subprocess.SubprocessError, OSError) as e:
         logger.error(f"Error getting SignalP version: {e}")
         return None
 
@@ -122,7 +155,7 @@ def run_signalp(
     output_dir,
     signalp_path="signalp6",
     organism="eukarya",
-    format="txt",
+    format="none",
     mode="fast",
     bsize=10,
     write_procs=8,
@@ -143,16 +176,12 @@ def run_signalp(
     Returns:
         str: Path to the main output file (prediction_results.txt)
     """
-    # Check if input file exists
     if not os.path.isfile(input_file):
         logger.error(f"Input file not found: {input_file}")
         return None
 
-    # Create output directory if it doesn't exist
-    if not os.path.isdir(output_dir):
-        os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(output_dir, exist_ok=True)
 
-    # Build command according to SignalP6 CLI
     cmd = [
         signalp_path,
         "--fastafile",
@@ -161,7 +190,6 @@ def run_signalp(
         output_dir,
     ]
 
-    # Add optional arguments
     if organism:
         cmd.extend(["--organism", organism])
     if format:
@@ -173,16 +201,13 @@ def run_signalp(
     if write_procs:
         cmd.extend(["--write_procs", str(write_procs)])
 
-    # Run command and log it to the terminal
     log_command(cmd)
     try:
-        # Redirect stdout and stderr to the log file
         log_file = os.path.join(output_dir, "signalp6.log")
         with open(log_file, "w") as log_fh:
             logger.info(f"Redirecting SignalP output to {log_file}")
             subprocess.run(cmd, check=True, stdout=log_fh, stderr=log_fh)
 
-        # SignalP6 creates prediction_results.txt as the main output file
         output_file = os.path.join(output_dir, "prediction_results.txt")
 
         if os.path.isfile(output_file):
@@ -191,88 +216,142 @@ def run_signalp(
         else:
             logger.error(f"SignalP output file not found: {output_file}")
             return None
-    except subprocess.SubprocessError as e:
+    except (subprocess.SubprocessError, OSError) as e:
         logger.error(f"Error running SignalP: {e}")
         return None
 
 
 def parse_signalp(input_file, output_file=None, gene_dict=None):
     """
-    Parse SignalP 6.0 output and convert to a standardized format.
+    Parse SignalP 6.0 tabular output and convert to a standardized format.
+
+    Supports both 5-column (``eukarya``) and 9-column (``other``) layouts by
+    deriving probability and cleavage-site column indices from the header line.
 
     Args:
         input_file (str): Path to SignalP 6.0 output file
         output_file (str, optional): Path to output file
-        gene_dict (dict, optional): Dictionary of gene information
+        gene_dict (dict, optional): Unused; kept for backwards API compatibility
 
     Returns:
-        dict: Dictionary of signal peptide predictions keyed by protein ID
+        dict: Dictionary of signal peptide predictions keyed by normalized protein ID
     """
-    # Check if input file exists
     if not os.path.isfile(input_file):
         logger.error(f"Input file not found: {input_file}")
         return None
 
-    # Parse SignalP output
     predictions = {}
+    prob_cols = {"OTHER": 2, "SP": 3}
+    cs_col_idx = 4
+    header_parsed = False
 
     try:
         with open(input_file, "r") as f:
             for line in f:
-                # Skip comment lines
                 if line.startswith("#"):
+                    if "\t" in line:
+                        header_cols = [
+                            c.strip()
+                            for c in line.lstrip("#").rstrip("\r\n").split("\t")
+                        ]
+                        if len(header_cols) >= 4 and header_cols[0].lower() == "id":
+                            detected_probs = {}
+                            detected_cs = None
+                            for idx, col_name in enumerate(header_cols[2:], start=2):
+                                lower = col_name.lower()
+                                if "cs pos" in lower or "cleavage" in lower:
+                                    detected_cs = idx
+                                else:
+                                    pred_label = _header_col_to_pred(col_name)
+                                    if pred_label:
+                                        detected_probs[pred_label] = idx
+                            if detected_probs:
+                                prob_cols = detected_probs
+                                cs_col_idx = detected_cs
+                                header_parsed = True
                     continue
 
-                # Skip empty lines
-                if not line.strip():
+                raw_line = line.rstrip("\r\n")
+                if not raw_line.strip():
                     continue
 
-                # Parse prediction line - SignalP6 uses tab-separated format
-                fields = line.strip().split("\t")
-
-                # Skip if not enough fields (need at least ID, Prediction, OTHER, SP columns)
+                fields = raw_line.split("\t")
                 if len(fields) < 4:
                     continue
 
-                # Get values from SignalP6 format:
-                # ID, Prediction, OTHER, SP(Sec/SPI), [CS Position]
-                protein_id = fields[0]
-                prediction = fields[1]  # OTHER, SP, LIPO, TAT, TATLIPO, PILIN
-                other_prob = float(fields[2])
-                sp_prob = float(fields[3])
+                protein_id = _normalize_protein_id(fields[0])
+                if not protein_id:
+                    continue
 
-                # Determine the main probability (highest confidence)
-                if prediction == "OTHER":
-                    probability = other_prob
+                prediction = _normalize_signalp_prediction(fields[1])
+
+                probabilities = {}
+                for label, idx in prob_cols.items():
+                    if idx < len(fields):
+                        raw_val = fields[idx].strip()
+                        if raw_val:
+                            try:
+                                probabilities[label] = float(raw_val)
+                            except ValueError:
+                                continue
+
+                if not header_parsed and len(fields) >= 9:
+                    # Handle headerless 9-column `--organism other` layout
+                    fallback_map = {
+                        "OTHER": 2,
+                        "SP": 3,
+                        "LIPO": 4,
+                        "TAT": 5,
+                        "TATLIPO": 6,
+                        "PILIN": 7,
+                    }
+                    probabilities = {}
+                    for label, idx in fallback_map.items():
+                        raw_val = fields[idx].strip()
+                        if raw_val:
+                            try:
+                                probabilities[label] = float(raw_val)
+                            except ValueError:
+                                continue
+                    effective_cs_idx = 8
                 else:
-                    probability = sp_prob
+                    effective_cs_idx = cs_col_idx
 
-                # Store prediction
-                predictions[protein_id] = {
+                probability = probabilities.get(
+                    prediction, max(probabilities.values(), default=0.0)
+                )
+
+                parsed = {
                     "prediction": prediction,
                     "probability": probability,
                     "has_signal_peptide": prediction != "OTHER",
-                    "other_prob": other_prob,
-                    "sp_prob": sp_prob,
                 }
+                if "OTHER" in probabilities:
+                    parsed["other_prob"] = probabilities["OTHER"]
+                if "SP" in probabilities:
+                    parsed["sp_prob"] = probabilities["SP"]
 
-                # Add cleavage site if available (SignalP6 format: "CS pos: 17-18. Pr: 0.9751")
-                if len(fields) > 4 and fields[4].strip():
-                    cs_info = fields[4].strip()
-                    if "CS pos:" in cs_info:
-                        # Extract position: "CS pos: 17-18. Pr: 0.9751"
-                        if ". Pr:" in cs_info:
-                            pos_part, prob_part = cs_info.split(". Pr:")
-                            pos_part = pos_part.replace("CS pos:", "").strip()
-                            prob_part = prob_part.strip()
-                            predictions[protein_id]["cleavage_site"] = pos_part
-                            predictions[protein_id]["cleavage_prob"] = float(prob_part)
-                        else:
-                            # Just position without probability
-                            pos_part = cs_info.replace("CS pos:", "").strip()
-                            predictions[protein_id]["cleavage_site"] = pos_part
+                cs_info = ""
+                if effective_cs_idx is not None and effective_cs_idx < len(fields):
+                    cs_info = fields[effective_cs_idx].strip()
+                elif not header_parsed and len(fields) > 4:
+                    for field in reversed(fields[4:]):
+                        if "CS pos:" in field:
+                            cs_info = field.strip()
+                            break
 
-        # Write to output file if specified
+                if cs_info:
+                    match = _CS_TABULAR_RE.search(cs_info)
+                    if match:
+                        parsed["cleavage_site"] = match.group(1)
+                        if match.group(2):
+                            try:
+                                parsed["cleavage_prob"] = float(match.group(2))
+                            except ValueError:
+                                pass
+
+                predictions[protein_id] = parsed
+
         if output_file:
             _write_signalp_annotations(output_file, predictions)
 
@@ -290,49 +369,47 @@ def parse_signalp_json(input_file, output_file=None, gene_dict=None):
     Args:
         input_file (str): Path to SignalP JSON output file
         output_file (str, optional): Path to output file
-        gene_dict (dict, optional): Dictionary of gene information
+        gene_dict (dict, optional): Unused; kept for backwards API compatibility
 
     Returns:
-        dict: Dictionary of signal peptide predictions keyed by protein ID
+        dict: Dictionary of signal peptide predictions keyed by normalized protein ID
     """
-    # Check if input file exists
     if not os.path.isfile(input_file):
         logger.error(f"Input file not found: {input_file}")
         return None
 
-    # Parse SignalP JSON output
     predictions = {}
 
     try:
         with open(input_file, "r") as f:
             data = json.load(f)
 
-            if isinstance(data, list):
-                entries = data
-                real_signalp6_json = False
-            elif isinstance(data, dict) and isinstance(data.get("SEQUENCES"), dict):
-                entries = data["SEQUENCES"].values()
-                real_signalp6_json = True
+        if isinstance(data, list):
+            entries = data
+            real_signalp6_json = False
+        elif isinstance(data, dict) and isinstance(data.get("SEQUENCES"), dict):
+            entries = data["SEQUENCES"].values()
+            real_signalp6_json = True
+        else:
+            raise ValueError("Unsupported SignalP JSON format")
+
+        for entry in entries:
+            if real_signalp6_json:
+                protein_id, parsed = _parse_signalp6_sequence_json_entry(entry)
             else:
-                raise ValueError("Unsupported SignalP JSON format")
+                protein_id = _normalize_protein_id(entry["ID"])
+                prediction = _normalize_signalp_prediction(entry["PREDICTION"])
+                parsed = {
+                    "prediction": prediction,
+                    "probability": float(entry["PROB"]),
+                    "has_signal_peptide": prediction != "OTHER",
+                }
+                if "CS_POS" in entry and entry["CS_POS"] != "-":
+                    parsed["cleavage_site"] = entry["CS_POS"]
 
-            for entry in entries:
-                if real_signalp6_json:
-                    protein_id, parsed = _parse_signalp6_sequence_json_entry(entry)
-                else:
-                    protein_id = entry["ID"]
-                    prediction = _normalize_signalp_prediction(entry["PREDICTION"])
-                    parsed = {
-                        "prediction": prediction,
-                        "probability": float(entry["PROB"]),
-                        "has_signal_peptide": prediction != "OTHER",
-                    }
-                    if "CS_POS" in entry and entry["CS_POS"] != "-":
-                        parsed["cleavage_site"] = entry["CS_POS"]
-
+            if protein_id:
                 predictions[protein_id] = parsed
 
-        # Write to output file if specified
         if output_file:
             _write_signalp_annotations(output_file, predictions)
 
@@ -354,16 +431,13 @@ def signalp_to_json(input_file, output_file):
     Returns:
         bool: True if successful, False otherwise
     """
-    # Check if input is already JSON
-    if input_file.endswith(".json"):
+    if input_file.lower().endswith(".json"):
         predictions = parse_signalp_json(input_file)
     else:
         predictions = parse_signalp(input_file)
 
-    if predictions:
-        with open(output_file, "w") as f:
-            json.dump(predictions, f, indent=2)
-        return True
+    if predictions is not None:
+        return _write_json(predictions, output_file)
     return False
 
 
@@ -378,9 +452,9 @@ def signalp_subparser(subparsers):
         "signalp6",
         description="Run SignalP 6.0 and parse results",
         help="Run SignalP 6.0 and parse results",
+        formatter_class=MyHelpFormatter,
     )
 
-    # Input/output options
     input_group = parser.add_argument_group("Input/Output")
     input_group.add_argument(
         "-i",
@@ -403,7 +477,6 @@ def signalp_subparser(subparsers):
         "--signalp_path", default="signalp6", help="Path to signalp6 executable"
     )
 
-    # SignalP options
     signalp_group = parser.add_argument_group("SignalP options")
     signalp_group.add_argument(
         "--format",
@@ -436,13 +509,11 @@ def signalp_subparser(subparsers):
         help="Number of parallel processes for writing output files",
     )
 
-    # Output format options
     format_group = parser.add_argument_group("Output format")
     format_group.add_argument(
         "--json", action="store_true", help="Output predictions in JSON format"
     )
 
-    # Set the function to call
     parser.set_defaults(func=run_signalp_cli)
 
 
@@ -452,80 +523,75 @@ def run_signalp_cli(args):
 
     Args:
         args: argparse arguments
+
+    Returns:
+        int: Exit status code (0 on success, 1 on failure)
     """
-    # Handle parse-only mode
     if args.parse:
         if not os.path.isfile(args.parse):
             logger.error(f"Parse file not found: {args.parse}")
-            return
+            return 1
 
-        # Get output directory
         if args.output:
             output_dir = args.output
         else:
-            # Use the directory of the parse file
             output_dir = os.path.dirname(args.parse) or os.getcwd()
 
-        # Create output directory if it doesn't exist
         os.makedirs(output_dir, exist_ok=True)
-
         logger.info(f"Parsing pre-computed SignalP results: {args.parse}")
 
-        # Parse SignalP results
         annotations_file = os.path.join(output_dir, "signalp.annotations.txt")
-        parser = parse_signalp_json if args.parse.endswith(".json") else parse_signalp
-        predictions = parser(args.parse, output_file=annotations_file)
+        parser_fn = (
+            parse_signalp_json
+            if args.parse.lower().endswith(".json")
+            else parse_signalp
+        )
+        predictions = parser_fn(args.parse, output_file=annotations_file)
 
-        if predictions:
-            logger.info(f"Parsed {len(predictions)} predictions from {args.parse}")
-            logger.info(f"Wrote annotations to {annotations_file}")
-
-            # Convert to JSON if requested
-            if args.json:
-                json_file = os.path.join(output_dir, "signalp.json")
-                if signalp_to_json(args.parse, json_file):
-                    logger.info(f"Wrote JSON predictions to {json_file}")
-                else:
-                    logger.error(f"Failed to write JSON predictions to {json_file}")
-        else:
+        if predictions is None:
             logger.error(f"Failed to parse predictions from {args.parse}")
+            return 1
 
-        return
+        logger.info(f"Parsed {len(predictions)} predictions from {args.parse}")
+        logger.info(f"Wrote annotations to {annotations_file}")
 
-    # Check if at least one input option is provided
+        if args.json:
+            json_file = os.path.join(output_dir, "signalp.json")
+            if _write_json(predictions, json_file):
+                logger.info(f"Wrote JSON predictions to {json_file}")
+            else:
+                logger.error(f"Failed to write JSON predictions to {json_file}")
+                return 1
+
+        return 0
+
     if not args.input and not args.file:
         logger.error("Either --input, --file, or --parse must be specified")
-        return
+        return 1
 
-    # Get input file
-    input_file = get_input_file(args, "proteins") if args.input else args.file
+    input_file = get_input_file(args, "proteins")
 
     if not input_file:
         logger.error("No protein FASTA file found")
-        return
+        return 1
 
-    # Get output directory
+    if not os.path.isfile(input_file):
+        logger.error(f"Input file not found: {input_file}")
+        return 1
+
     if args.output:
         output_dir = args.output
-    elif args.input:  # Only use default output dir if using funannotate2 predict dir
+    elif args.input and not args.file:
         output_dir = get_default_output_dir(args.input)
     else:
-        # If using direct file input without output dir, use current directory
-        output_dir = (
-            os.path.dirname(args.file) if os.path.dirname(args.file) else os.getcwd()
-        )
+        output_dir = os.path.dirname(args.file) or os.getcwd()
 
-    # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
 
-    # Set output prefix for annotation files
     output_prefix = os.path.join(output_dir, "signalp6")
-
-    # We'll use the module-level logger which is already initialized
     working_dir = os.path.join(output_dir, f"signalp6_{str(uuid.uuid4())[:8]}")
     os.makedirs(working_dir, exist_ok=True)
 
-    # Run SignalP
     output_file = run_signalp(
         input_file=input_file,
         output_dir=working_dir,
@@ -537,43 +603,49 @@ def run_signalp_cli(args):
         write_procs=args.write_procs,
     )
 
-    if output_file:
-        # Parse predictions
-        funannotate_file = f"{output_prefix}.annotations.txt"
-
-        # Parse the output file
-        predictions = parse_signalp(output_file, output_file=funannotate_file)
-
-        if predictions:
-            # Count signal peptides
-            signal_count = sum(
-                1 for pred in predictions.values() if pred["has_signal_peptide"]
-            )
-
-            logger.info(f"Parsed {len(predictions)} predictions from {output_file}")
-            logger.info(f"Found {signal_count} proteins with signal peptides")
-            logger.info(f"Wrote annotations to {funannotate_file}")
-
-            # Convert to JSON if requested
-            if args.json:
-                json_file = os.path.join(output_dir, "signalp6.json")
-                if signalp_to_json(output_file, json_file):
-                    logger.info(f"Wrote JSON predictions to {json_file}")
-                else:
-                    logger.error(f"Failed to write JSON predictions to {json_file}")
-        else:
-            logger.error(f"Failed to parse predictions from {output_file}")
-    else:
+    if not output_file:
+        if os.path.isdir(working_dir) and not os.listdir(working_dir):
+            shutil.rmtree(working_dir, ignore_errors=True)
         logger.error("Failed to run SignalP")
+        return 1
+
+    funannotate_file = f"{output_prefix}.annotations.txt"
+    predictions = parse_signalp(output_file, output_file=funannotate_file)
+
+    if predictions is None:
+        logger.error(f"Failed to parse predictions from {output_file}")
+        return 1
+
+    signal_count = sum(
+        1 for pred in predictions.values() if pred["has_signal_peptide"]
+    )
+    logger.info(f"Parsed {len(predictions)} predictions from {output_file}")
+    logger.info(f"Found {signal_count} proteins with signal peptides")
+    logger.info(f"Wrote annotations to {funannotate_file}")
+
+    if args.json:
+        json_file = os.path.join(output_dir, "signalp6.json")
+        if _write_json(predictions, json_file):
+            logger.info(f"Wrote JSON predictions to {json_file}")
+        else:
+            logger.error(f"Failed to write JSON predictions to {json_file}")
+            return 1
+
+    return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run SignalP and parse results")
     subparsers = parser.add_subparsers(dest="command")
     signalp_subparser(subparsers)
-    args = parser.parse_args()
+    parsed_args = parser.parse_args()
 
-    if args.command == "signalp6":
-        run_signalp_cli(args)
+    if parsed_args.command == "signalp6":
+        startLogging()
+        try:
+            exit_code = run_signalp_cli(parsed_args)
+        finally:
+            _clear_handlers(logging.getLogger("funannotate2_addons"))
+        raise SystemExit(exit_code)
     else:
         parser.print_help()

@@ -23,10 +23,13 @@ pytest tests/unit/test_emapper.py
 ## Test Structure
 
 - `unit/`: Unit tests for individual modules
+  - `test_antismash.py`: Tests for the antiSMASH module
+  - `test_cli.py`: Tests for CLI parsing and dispatch
   - `test_emapper.py`: Tests for the EggNOG Mapper module
   - `test_iprscan.py`: Tests for the InterProScan module
-  - `test_antismash.py`: Tests for the antiSMASH module
-  - `test_signalp.py`: Tests for the SignalP module
+  - `test_signalp6.py`: Tests for the SignalP 6 module
+  - `test_utilities.py`: Tests for legacy/system utility helpers
+  - `test_utils_and_log.py`: Tests for `utils.py`, `log.py`, `help_formatter.py`, and hardened `utilities.py`
 
 ## Adding New Tests
 
