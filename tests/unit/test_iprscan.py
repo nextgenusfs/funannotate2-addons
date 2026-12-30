@@ -203,11 +203,11 @@ class TestIprscan(unittest.TestCase):
         _assert_valid_annotation_tsv(self, out_tsv)
 
     def test_parse_iprscan_dispatches_case_insensitively(self):
-        upper_xml = os.path.join(self.test_dir, "SAMPLE.XML")
+        upper_xml = os.path.join(self.test_dir, "UPPER_SAMPLE.XML")
         shutil.copy2(self.sample_xml_file, upper_xml)
         self.assertIn("paralogA", parse_iprscan(upper_xml))
 
-        upper_tsv = os.path.join(self.test_dir, "SAMPLE.TSV")
+        upper_tsv = os.path.join(self.test_dir, "UPPER_SAMPLE.TSV")
         shutil.copy2(self.sample_tsv_file, upper_tsv)
         self.assertIn("protein1", parse_iprscan(upper_tsv))
 
