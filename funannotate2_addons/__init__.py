@@ -4,4 +4,4 @@ try:
     __version__ = importlib.metadata.version("funannotate2_addons")
 except importlib.metadata.PackageNotFoundError:
     # Fallback version for development
-    __version__ = "26.3.7"
+    __version__ = "26.12.30"
